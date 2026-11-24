@@ -39,6 +39,9 @@ export function BranchBar({
   const [label, setLabel] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [note, setNote] = useState("");
+  const [withSummary, setWithSummary] = useState(true);
+  const [expanded, setExpanded] = useState<string | null>(null);
 
   const refresh = () => {
     listBranches(sessionId).then(setNodes).catch(() => setNodes([]));
@@ -75,6 +78,7 @@ export function BranchBar({
     }
     setBusy(true);
     setError("");
+    setNote("");
     try {
       const result = await branchTask({
         source_task_id: source.task_id,
@@ -83,6 +87,7 @@ export function BranchBar({
         workspace,
         goal: goal.trim(),
         label: label.trim(),
+        with_summary: withSummary,
       });
       setPicking(false);
       setFromSeq("");
@@ -90,6 +95,13 @@ export function BranchBar({
       setLabel("");
       refresh();
       onBranched(result.task_id);
+      // ★ P2 遗留：接口会回显"实际截在哪"——用户填的序号可能被安全边界退回
+      let msg = result.cut_at_seq !== seq
+        ? `已退到最近的完整轮次：实际从 seq ${result.cut_at_seq} 分叉`
+        : `已从 seq ${result.cut_at_seq} 分叉`;
+      if (result.summary) msg += " · 已带上被放弃路径的摘要";
+      else if (result.goal_injected) msg += " · 已带上原任务目标";
+      setNote(msg);
     } catch (e) {
       setError(e instanceof Error ? e.message : "派生失败");
     } finally {
@@ -121,6 +133,16 @@ export function BranchBar({
               seq {n.from_seq}
             </span>
           </button>
+          {n.summary && (
+            <button
+              type="button"
+              onClick={() => setExpanded(expanded === n.node_id ? null : n.node_id)}
+              className="shrink-0 rounded border border-tone-amber/40 px-1.5 py-0.5 text-[10px] text-tone-amber hover:bg-ink-800"
+              title="这个分支带来了被放弃路径的经验摘要，点开查看"
+            >
+              经验
+            </button>
+          )}
           <span
             className={`shrink-0 text-[10px] ${
               t?.status === "done"
@@ -150,6 +172,15 @@ export function BranchBar({
             </button>
           )}
         </div>
+        {expanded === n.node_id && n.summary && (
+          <div
+            className="mx-2 mb-1 rounded border border-tone-amber/25 bg-ink-900 px-2 py-1.5 text-[11px] leading-relaxed text-slate-400"
+            style={{ marginLeft: 20 + depth * 14 }}
+          >
+            <span className="mr-1 text-tone-amber">被放弃路径：</span>
+            {n.summary}
+          </div>
+        )}
         {kids.map((k) => renderNode(k, depth + 1))}
       </div>
     );
@@ -204,6 +235,15 @@ export function BranchBar({
                 className="ml-1 w-28 rounded border border-ink-600 bg-ink-950 px-2 py-1 text-[12px] text-slate-200"
               />
             </label>
+            <label className="flex items-center gap-1 text-[11px] text-slate-500">
+              <input
+                type="checkbox"
+                checked={withSummary}
+                onChange={(e) => setWithSummary(e.target.checked)}
+                className="accent-blue-500"
+              />
+              带经验摘要
+            </label>
             <button
               type="button"
               disabled={busy}
@@ -225,6 +265,7 @@ export function BranchBar({
             </button>
           </div>
           {error && <p className="mt-1.5 text-[11px] text-tone-red">{error}</p>}
+          {note && <p className="mt-1.5 text-[11px] text-tone-green">{note}</p>}
         </div>
       )}
     </div>

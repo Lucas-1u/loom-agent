@@ -89,6 +89,8 @@ class BranchTaskBody(BaseModel):
     forbidden_paths: list[str] = Field(default_factory=list)
     mode: str = ""
     web_search: bool = False
+    # P3：是否调模型总结被放弃的路径。false = 更快，但不带经验过去
+    with_summary: bool = True
 
 
 class DeleteSessionBody(BaseModel):
@@ -528,6 +530,7 @@ def create_app(
                 forbidden_paths=body.forbidden_paths or None,
                 mode=body.mode,
                 web_search=body.web_search,
+                with_summary=body.with_summary,
             )
         except Exception as exc:  # SchedulerError / StoreError 都要变成 4xx
             raise HTTPException(400, str(exc)) from exc

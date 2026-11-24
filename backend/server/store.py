@@ -69,7 +69,8 @@ IDEM_MAX_ROWS = 1000
 # v5：投影表补 token 用量列（对比表 #4）——来自 llm.usage 事件
 # v6：投影表补墙钟分解列（对比表 #52）——llm_ms / tool_ms / first_token_ms
 # v7：会话分支关系表（#57）——只记"谁从谁分出来"，不复制消息或状态
-SCHEMA_VERSION = 7
+# v8：分支表加 summary 列（#58）——被放弃路径的经验摘要
+SCHEMA_VERSION = 8
 
 # 导出文件格式标识（改结构就换它，导入端据此拒绝旧文件）
 EXPORT_FORMAT = "loom.task.v1"
@@ -131,6 +132,8 @@ CREATE TABLE IF NOT EXISTS session_branches (
   parent_task_id  TEXT,
   from_seq        INTEGER NOT NULL DEFAULT 0,
   label           TEXT NOT NULL DEFAULT '',
+  -- v8：被放弃那条路径的摘要（#58）。不进 task_history，避免污染消息视图
+  summary         TEXT NOT NULL DEFAULT '',
   created_at      REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_branches_session
@@ -1069,6 +1072,15 @@ class TaskStore:
 
             # ---- 补齐分支表（任何版本都跑一次，v7）----------------------------
             conn.executescript(BRANCHES_DDL)
+            # ---- v8：分支表补 summary 列（缺列就补，幂等）---------------------
+            br_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(session_branches)").fetchall()
+            }
+            if br_cols and "summary" not in br_cols:
+                conn.execute(
+                    "ALTER TABLE session_branches ADD COLUMN summary TEXT NOT NULL DEFAULT ''"
+                )
 
             # ---- v5 迁移：投影表补 token 列（对比表 #4）-----------------------
             # ★ 用"缺列就补"而不是 `if ver < 5`：
@@ -1167,8 +1179,8 @@ class TaskStore:
                 """
                 INSERT INTO session_branches
                   (node_id, session_id, task_id, parent_node_id, parent_task_id,
-                   from_seq, label, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   from_seq, label, summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     node_id,
@@ -1178,6 +1190,7 @@ class TaskStore:
                     node.get("parent_task_id") or None,
                     int(node.get("from_seq", 0)),
                     str(node.get("label") or ""),
+                    str(node.get("summary") or ""),
                     float(node.get("created_at") or time.time()),
                 ),
             )

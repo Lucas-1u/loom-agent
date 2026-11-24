@@ -1865,7 +1865,7 @@ async def test_branches(db: TmpDB) -> None:
     # 成功派生：源任务已回到终态；工作区用临时目录（真实存在，避免后台噪音）
     out = await sch.submit_branch(
         source_task_id="t_src", from_seq=3, goal="换个思路",
-        session_id="s_branch", workspace=db.dir, label="方案B",
+        session_id="s_branch", workspace=db.dir, label="方案B", with_summary=False,
     )
     bid = out["task_id"]
     check(out["copied_messages"] == 4, f"★ 3 条前缀 + 1 条回溯 goal（{out['copied_messages']}）")
@@ -1887,12 +1887,121 @@ async def test_branches(db: TmpDB) -> None:
     # 目标没改 → 不注入（新任务的 state.goal 里已经有了）
     out2 = await sch.submit_branch(
         source_task_id="t_src", from_seq=3, goal="原任务",
-        session_id="s_branch", workspace=db.dir,
+        session_id="s_branch", workspace=db.dir, with_summary=False,
     )
     h2 = await s.load_history(out2["task_id"])
     check(out2["goal_injected"] is False, "★ 目标未改写时不重复注入")
     check(len(h2) == 3, f"历史只有 3 条前缀（{len(h2)}）")
 
+    await sch.shutdown()  # 派生的后台任务剧本不足，停掉避免日志噪音
+    await s.close()
+
+
+async def test_branch_summaries(db: TmpDB) -> None:
+    """[BS] 分支摘要（#58 P3）：被放弃路径的经验带回新分支。"""
+    print("\n[BS] 分支摘要（P3）")
+    from backend.models.adapter import Message, ModelReply
+    from backend.server.scheduler import (
+        BRANCH_SUMMARY_PROMPT, TaskScheduler, abandoned_to_text,
+    )
+
+    s = db.store()
+    await s.init()
+
+    # ---- 1. 纯函数：文本化 + 上限 ----
+    msgs = [
+        Message.system("不该出现"),
+        Message.user("试方案 A"),
+        Message.assistant("调工具", reasoning="思考中…"),
+        Message.tool_result("c1", "read_file", "结果内容"),
+    ]
+    text = abandoned_to_text(msgs)
+    check("试方案 A" in text and "[调用" not in text, "★ 文本化保留正文")
+    check("不该出现" not in text, "★ system 消息不进摘要材料")
+    check("[tool]" in text, "保留角色标记")
+    tiny = abandoned_to_text(msgs, max_chars=20)
+    check("省略" in tiny, "★ 超长时截断并标注")
+
+    # ---- 2. 端到端：摘要注入 + 存表 ----
+    await s.upsert_session(mk_session("s_bs", ws=db.dir))
+    await s.create_task({
+        "task_id": "bs_src", "session_id": "s_bs", "goal": "原任务",
+        "status": "done", "workspace": db.dir, "created_at": time.time(),
+    })
+    await s.append_history("bs_src", [
+        {"seq": 1, "role": "user", "content": "读配置文件"},
+        {"seq": 2, "role": "assistant", "content": "确认写法"},
+        {"seq": 3, "role": "assistant", "content": "试了方案 A，报了 TypeError"},
+        {"seq": 4, "role": "assistant", "content": "方案 A 走不通，放弃"},
+    ])
+
+    summary_reply = ModelReply(
+        content="方案 A 因 TypeError 放弃；配置文件实际用 JSON5 语法。",
+        model="fake-1",
+    )
+    sch = TaskScheduler(
+        store=s, hub=EventHub(), adapter=FakeAdapter([summary_reply]),
+        registry=build_default_registry(), config=AgentConfig(),
+    )
+    out = await sch.submit_branch(
+        source_task_id="bs_src", from_seq=2, goal="换个方案 B",
+        session_id="s_bs", workspace=db.dir,
+    )
+    check(out["summary"] == summary_reply.content, "★ 摘要由模型生成并回显")
+    hist = await s.load_history(out["task_id"])
+    check(hist[0]["role"] == "system" and "被放弃路径" in hist[0]["content"],
+          "★★ 摘要作为 system 消息插在新历史最前")
+    check(summary_reply.content in hist[0]["content"], "摘要正文完整保留")
+    node = await s.get_branch(out["task_id"])
+    check(node["summary"] == summary_reply.content, "★★ 摘要也存进分支表（前端可读）")
+    check(sch._adapter.calls and
+          sch._adapter.calls[0][0].role == "system" and
+          BRANCH_SUMMARY_PROMPT[:20] in sch._adapter.calls[0][0].content,
+          "摘要调用带了专用 prompt")
+
+    # ---- 3. 降级：摘要失败不阻断派生 ----
+    class BrokenAdapter(FakeAdapter):
+        async def chat(self, messages, tools=None, **kw):
+            raise RuntimeError("模拟摘要服务挂了")
+
+    sch2 = TaskScheduler(
+        store=s, hub=EventHub(), adapter=BrokenAdapter(),
+        registry=build_default_registry(), config=AgentConfig(),
+    )
+    out2 = await sch2.submit_branch(
+        source_task_id="bs_src", from_seq=2, goal="摘要挂了也要能派生",
+        session_id="s_bs", workspace=db.dir,
+    )
+    check(out2["summary"] == "", "★ 摘要失败时返回空串")
+    h2 = await s.load_history(out2["task_id"])
+    check(all(m["role"] != "system" for m in h2), "★★ 失败时不注入伪造摘要")
+    check(len(h2) == 3, "派生本身照常完成（1 goal + 2 前缀）")
+
+    # ---- 4. with_summary=False 跳过调用 ----
+    class CountingAdapter(FakeAdapter):
+        def __init__(self):
+            super().__init__()
+            self.chat_calls = 0
+        async def chat(self, messages, tools=None, **kw):
+            self.chat_calls += 1
+            return ModelReply(content="不该被调用", model="fake-1")
+
+    ca = CountingAdapter()
+    sch3 = TaskScheduler(
+        store=s, hub=EventHub(), adapter=ca,
+        registry=build_default_registry(), config=AgentConfig(),
+    )
+    await sch3.submit_branch(
+        source_task_id="bs_src", from_seq=2, goal="不总结",
+        session_id="s_bs", workspace=db.dir, with_summary=False,
+    )
+    check(ca.chat_calls == 0, "★★ with_summary=False 时一次模型都不调")
+
+    # 派生出来的任务会立刻入队启动；测试用的假 adapter 剧本不足，
+    # 不停掉就会在后台抛异常污染日志（不影响断言，但很难看）。
+    await sch.shutdown()
+    await sch2.shutdown()
+    await sch3.shutdown()
     await s.close()
 
 
@@ -2212,6 +2321,7 @@ async def test_projections(db: TmpDB) -> None:
 
 async def test_m1(db: TmpDB) -> None:
     await test_branches(db)
+    await test_branch_summaries(db)
     await test_task_history(db)
 
 

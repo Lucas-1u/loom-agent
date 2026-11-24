@@ -36,7 +36,7 @@ from typing import Any
 from ..agent.checkpoint import LocalDiskCheckpointStore, plan_resume
 from ..agent.core import AgentConfig
 from ..agent.history_log import entries_to_messages, safe_branch_cut
-from ..models.adapter import ModelAdapter
+from ..models.adapter import Message, ModelAdapter
 from ..tools.registry import ToolRegistry
 from .hub import EventHub
 from .runtime import FORCE_CANCEL_GRACE_S, TaskRuntime
@@ -52,6 +52,45 @@ TERMINAL = {"done", "aborted", "failed"}
 
 class SchedulerError(RuntimeError):
     pass
+
+
+# 摘要超时：讯飞实测单独调用约 10s，但并发/网络抖动可能到 80s+。
+# 与其让派生偶尔失败，不如给够时间；超时也只是降级，不阻断。
+BRANCH_SUMMARY_TIMEOUT_S = 90.0
+
+BRANCH_SUMMARY_PROMPT = """下面是一段编码任务里**已经被放弃**的工作过程（从某个节点继续往下走，最后没采用）。
+请压缩成不超过 250 字的中文摘要，帮后来者避免重复踩坑。
+
+只保留三类信息：
+1. 那条路尝试了什么方案（具体到工具/文件/命令）
+2. 为什么放弃（具体报错、失败原因、走不通的理由）
+3. 有没有可复用的结论（确认过的事实）
+
+不要复述原文，不要编造记录里没有的内容，没提到的就写"无"。只输出摘要本身。"""
+
+
+def abandoned_to_text(msgs: list[Message], *, max_chars: int = 12_000) -> str:
+    """把被放弃的消息序列转成给摘要模型看的纯文本（有上限，防上下文爆炸）。"""
+    lines: list[str] = []
+    total = 0
+    for m in msgs:
+        if m.role == "system":
+            continue
+        body = (m.content or "").strip()
+        if m.role == "assistant" and m.reasoning:
+            body = f"[思考] {(m.reasoning or '')[:200]} …\n{body}"
+        if m.tool_calls:
+            names = ", ".join(tc.name for tc in m.tool_calls)
+            body = f"[调用 {names}]\n{body}"
+        if not body:
+            continue
+        line = f"[{m.role}] {body[:1500]}"
+        if total + len(line) > max_chars:
+            lines.append(f"…（后续省略，原文共 {len(msgs)} 条消息）")
+            break
+        lines.append(line)
+        total += len(line)
+    return "\n".join(lines)
 
 
 class TaskScheduler:
@@ -163,6 +202,17 @@ class TaskScheduler:
         await self.pump()
         return await self.describe(tid) or {}
 
+    async def _summarize_abandoned(self, text: str) -> str:
+        """用同一个 adapter 总结被放弃的路径。失败/超时由调用方降级处理。"""
+        # max_tokens 给足：推理模型会先花一大段 reasoning_content，
+        # 预算太小会出现"正文空、只有推理"（讯飞 spark-x2.6 实测过）。
+        reply = await self._adapter.chat(
+            [Message.system(BRANCH_SUMMARY_PROMPT), Message.user(text)],
+            temperature=0.2,
+            max_tokens=1500,
+        )
+        return (getattr(reply, "content", "") or "").strip()
+
     async def submit_branch(
         self,
         *,
@@ -176,9 +226,10 @@ class TaskScheduler:
         forbidden_paths: list[str] | None = None,
         mode: str = "",
         web_search: bool = False,
+        with_summary: bool = True,
     ) -> dict[str, Any]:
         """
-        从旧任务的某个轮次边界派生一个新任务（对比表 #57，P1）。
+        从旧任务的某个轮次边界派生一个新任务（对比表 #57 P1 / #58 P3）。
 
         ★ 为什么是"新任务"而不是"挪指针"：
           Loom 的任务身上绑着预算、计划、checkpoint、文件基线、审计。
@@ -238,6 +289,41 @@ class TaskScheduler:
                 }, *kept]
                 goal_injected = True
 
+        # ---- P3：被放弃路径的摘要 ----------------------------------------
+        # ★ 必须在**入队前**生成：pump() 会立刻启动任务并构建上下文，
+        #   入队后才写摘要的话，任务根本看不到。
+        # ★ best-effort：超时/失败就当没有，绝不阻断派生（摘要是锦上添花）。
+        summary_text = ""
+        if with_summary:
+            full_entries = await self._store.load_history(source_task_id)
+            abandoned = entries_to_messages(full_entries)[cut:]
+            abandoned_text = abandoned_to_text(abandoned)
+            if abandoned_text.strip():
+                try:
+                    summary_text = await asyncio.wait_for(
+                        self._summarize_abandoned(abandoned_text),
+                        timeout=BRANCH_SUMMARY_TIMEOUT_S,
+                    )
+                except asyncio.TimeoutError:
+                    log.warning("分支摘要生成超时（%.0fs，不影响派生，继续不带摘要）",
+                                BRANCH_SUMMARY_TIMEOUT_S)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("分支摘要生成失败（不影响派生）：%s: %s",
+                                type(exc).__name__, exc)
+
+        if summary_text:
+            kept = [{
+                "seq": 0,
+                "role": "system",
+                "content": (
+                    "［分支背景·被放弃路径的摘要］\n"
+                    "以下是从同一分叉点继续往下、但被放弃的那条路。避免重复踩坑：\n"
+                    + summary_text
+                ),
+                "reasoning": "", "tool_call_id": "", "tool_name": "",
+                "tool_calls_json": "", "created_at": time.time(),
+            }, *kept]
+
         task_id = f"task_{uuid.uuid4().hex[:10]}"
         node_id = f"node_{uuid.uuid4().hex[:10]}"
         now = time.time()
@@ -268,6 +354,7 @@ class TaskScheduler:
             "parent_task_id": source_task_id,
             "from_seq": kept[-1]["seq"],
             "label": label,
+            "summary": summary_text,
             "created_at": now,
         })
 
@@ -290,6 +377,7 @@ class TaskScheduler:
             # 注入的 goal 也进了历史，但它不是"从源任务复制的"，单独说明
             "goal_injected": goal_injected,
             "history_messages": len(remapped),
+            "summary": summary_text,
         }
 
     # ===================================================================== #

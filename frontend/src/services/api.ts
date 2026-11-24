@@ -350,6 +350,8 @@ export interface BranchNode {
   parent_task_id: string | null;
   from_seq: number;
   label: string;
+  /** P3：被放弃路径的摘要（可能为空） */
+  summary: string;
   created_at: number;
 }
 
@@ -367,6 +369,8 @@ export interface BranchResult extends TaskSnapshot {
   cut_at_seq: number;
   goal_injected: boolean;
   history_messages: number;
+  /** P3：被放弃路径的摘要（失败时为空串） */
+  summary: string;
 }
 
 export async function branchTask(
@@ -379,6 +383,8 @@ export async function branchTask(
     label?: string;
     mode?: SessionMode;
     web_search?: boolean;
+    /** P3：关掉摘要生成可让派生更快（默认 true） */
+    with_summary?: boolean;
   },
 ): Promise<BranchResult> {
   return request<BranchResult>("/api/tasks/branch", { method: "POST", body: b });
