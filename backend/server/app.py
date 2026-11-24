@@ -76,6 +76,21 @@ class CreateTaskBody(BaseModel):
     web_search: bool = False
 
 
+class BranchTaskBody(BaseModel):
+    """从旧任务的某个消息边界派生新任务（#57 P1）。"""
+
+    source_task_id: str
+    from_seq: int = Field(ge=1, description="从源任务的第几条消息开始截断（含）")
+    session_id: str
+    goal: str = Field(min_length=1)
+    workspace: str = ""
+    label: str = ""
+    allowed_paths: list[str] = Field(default_factory=list)
+    forbidden_paths: list[str] = Field(default_factory=list)
+    mode: str = ""
+    web_search: bool = False
+
+
 class DeleteSessionBody(BaseModel):
     """删除会话的请求体。
 
@@ -487,6 +502,45 @@ def create_app(
             web_search=body.web_search,
         )
         return snap
+
+    @app.post("/api/tasks/branch")
+    async def branch_task(body: BranchTaskBody) -> dict[str, Any]:
+        """
+        从旧任务的某个轮次边界派生新任务（#57 P1）。
+
+        ★ 旧任务一动不动；新任务全新状态（预算/计划/checkpoint/审计都从零）。
+          只有消息前缀被复制过去 —— 那代表"当时模型看到了什么"。
+        ★ 截断会自动退到最近的完整轮次边界，不会切在 tool_calls 和结果之间。
+        """
+        workspace = body.workspace
+        if not workspace:
+            sess = await store.get_session(body.session_id)
+            workspace = str((sess or {}).get("workspace") or "")
+        try:
+            return await scheduler.submit_branch(
+                source_task_id=body.source_task_id,
+                from_seq=body.from_seq,
+                goal=body.goal,
+                session_id=body.session_id,
+                workspace=workspace,
+                label=body.label,
+                allowed_paths=body.allowed_paths or None,
+                forbidden_paths=body.forbidden_paths or None,
+                mode=body.mode,
+                web_search=body.web_search,
+            )
+        except Exception as exc:  # SchedulerError / StoreError 都要变成 4xx
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/branches")
+    async def list_branches(session_id: str) -> dict[str, Any]:
+        """会话内的分支关系（节点列表），给前端画树用。"""
+        return {"branches": await store.list_branches(session_id)}
+
+    @app.get("/api/tasks/{task_id}/branch")
+    async def get_task_branch(task_id: str) -> dict[str, Any]:
+        """某个任务对应的分支节点；不是分支任务则返回 null。"""
+        return {"branch": await store.get_branch(task_id)}
 
     @app.get("/api/tasks/{task_id}")
     async def get_task(task_id: str) -> dict[str, Any]:

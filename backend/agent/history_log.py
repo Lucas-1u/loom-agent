@@ -95,6 +95,48 @@ def entries_to_messages(entries: list[dict[str, Any]]) -> list[Message]:
     return out
 
 
+def safe_branch_cut(messages: list[Message]) -> int:
+    """
+    返回可以安全截断的消息条数（前缀长度）：**不会切在 assistant 的 tool_calls
+    和对应 tool 结果之间**。
+
+    ★ 为什么不能想切哪条切哪条：
+      分支派生会把前 N 条消息当作新任务的完整历史。如果正好切在
+      「assistant 声明了 2 个 tool_calls、只跟了 1 条 tool 结果」的地方，
+      新任务第一次调模型就被 OpenAI 协议拒绝（400，缺少 tool 消息）。
+      这和 checkpoint 恢复的缺口检查是同一个风险，判据直接复用
+      `find_tool_call_gaps`。
+
+    ★ 返回的是**条数**，不是 seq：调用方自己映射到自己的存储序号。
+    ★ 空历史返回 0（合法的空分支）。
+    """
+    # 逐前缀试探：从头开始找最大的无缺口前缀。
+    # 消息量一般几十到几百条，O(n²) 在这里完全可接受；
+    # 重要的是逻辑直白 —— 逐条加进去，一旦产生缺口就停。
+    cut = 0
+    pending = 0  # 还未被 tool 结果覆盖的 tool_call 数
+    for i, m in enumerate(messages):
+        if m.role == "assistant" and m.tool_calls:
+            # 上一组必须已经收齐才能开新的一组
+            if pending:
+                break
+            pending = len(m.tool_calls)
+        elif m.role == "tool":
+            if pending:
+                pending -= 1
+        elif pending:
+            # 中间插了 user/system —— 协议上 tool 组还没完成
+            break
+        cut = i + 1
+    # 尾部还挂着未完成的 tool_calls → 退回到那组 assistant 之前
+    if pending:
+        for i in range(cut - 1, -1, -1):
+            if messages[i].role == "assistant" and messages[i].tool_calls:
+                cut = i
+                break
+    return cut
+
+
 def find_tool_call_gaps(messages: list[Message]) -> list[str]:
     """
     找出「assistant 声明了 tool_calls，但后面没有对应数量的 tool 结果」的缺口。

@@ -35,6 +35,7 @@ from typing import Any
 
 from ..agent.checkpoint import LocalDiskCheckpointStore, plan_resume
 from ..agent.core import AgentConfig
+from ..agent.history_log import entries_to_messages, safe_branch_cut
 from ..models.adapter import ModelAdapter
 from ..tools.registry import ToolRegistry
 from .hub import EventHub
@@ -161,6 +162,105 @@ class TaskScheduler:
 
         await self.pump()
         return await self.describe(tid) or {}
+
+    async def submit_branch(
+        self,
+        *,
+        source_task_id: str,
+        from_seq: int,
+        goal: str,
+        session_id: str,
+        workspace: str,
+        label: str = "",
+        allowed_paths: list[str] | None = None,
+        forbidden_paths: list[str] | None = None,
+        mode: str = "",
+        web_search: bool = False,
+    ) -> dict[str, Any]:
+        """
+        从旧任务的某个轮次边界派生一个新任务（对比表 #57，P1）。
+
+        ★ 为什么是"新任务"而不是"挪指针"：
+          Loom 的任务身上绑着预算、计划、checkpoint、文件基线、审计。
+          只挪历史指针会让模型以为回到了过去，但文件已经改了、预算已经烧了 ——
+          比没有分支更危险。所以回退 = 全新任务，旧任务一动不动。
+
+        ★ 边界：截断点由 `safe_branch_cut` 决定，不会切在 tool_calls 和结果之间。
+
+        ★ 不复制：state_json（新状态）、checkpoint（新任务从零）、events（新事件流）。
+          **只复制消息前缀**，因为那是模型需要的"我当时看到了什么"。
+        """
+        src = await self._store.get_task(source_task_id)
+        if src is None:
+            raise SchedulerError(f"源任务不存在：{source_task_id}")
+
+        # 只从终态任务派生：运行中的任务历史还在写，截到一半没有意义
+        if src.get("status") not in ("done", "failed", "aborted"):
+            raise SchedulerError(
+                f"只能从已结束的任务派生（当前 {src.get('status')}）"
+            )
+        if str(src.get("session_id") or "") != session_id:
+            raise SchedulerError("源任务不属于该会话")
+        if str(src.get("workspace") or "") != workspace:
+            raise SchedulerError("工作区不一致：分支必须在源任务的同一工作区里跑")
+
+        entries = await self._store.load_history_prefix(source_task_id, int(from_seq))
+        messages = entries_to_messages(entries)
+        cut = safe_branch_cut(messages)
+        if cut <= 0:
+            raise SchedulerError("截断位置之前没有可用的完整轮次")
+        kept = entries[:cut]
+
+        task_id = f"task_{uuid.uuid4().hex[:10]}"
+        node_id = f"node_{uuid.uuid4().hex[:10]}"
+        now = time.time()
+
+        # ★ 先建任务、写历史、登记节点，**都成功之后**才入队。
+        #   入队后 pump 会立刻启动任务，那时历史必须已经就位。
+        await self._store.create_task({
+            "task_id": task_id,
+            "session_id": session_id,
+            "parent_task_id": source_task_id,
+            "goal": goal,
+            "status": "created",
+            "model": "",
+            "workspace": workspace,
+            "created_at": now,
+            "started_at": None,
+        })
+        # 重排 seq：新任务从 1 开始，保持相对顺序
+        remapped = [{**e, "seq": i + 1} for i, e in enumerate(kept)]
+        await self._store.append_history(task_id, remapped)
+
+        parent_node = await self._store.get_branch(source_task_id)
+        await self._store.insert_branch({
+            "node_id": node_id,
+            "session_id": session_id,
+            "task_id": task_id,
+            "parent_node_id": parent_node["node_id"] if parent_node else None,
+            "parent_task_id": source_task_id,
+            "from_seq": kept[-1]["seq"],
+            "label": label,
+            "created_at": now,
+        })
+
+        async with self._lock:
+            self._session_of[task_id] = session_id
+            self._scope_of[task_id] = (
+                list(allowed_paths or []), list(forbidden_paths or [])
+            )
+            self._mode_of[task_id] = str(mode or "")
+            self._web_search_of[task_id] = bool(web_search)
+            self._queue.append(task_id)
+
+        await self.pump()
+        return {
+            **(await self.describe(task_id) or {}),
+            "node_id": node_id,
+            "parent_task_id": source_task_id,
+            "copied_messages": len(remapped),
+            "cut_at_seq": kept[-1]["seq"],
+        }
 
     # ===================================================================== #
     # 调度

@@ -1754,6 +1754,135 @@ async def test_task_history(db: TmpDB) -> None:
     await s.close()
 
 
+async def test_branches(db: TmpDB) -> None:
+    """[BR] 会话分支 P1：安全截断 + 关系表 + 端到端派生。"""
+    print("\n[BR] 会话分支（P1）")
+    from backend.agent.history_log import entries_to_messages, safe_branch_cut
+    from backend.server.scheduler import TaskScheduler
+
+    s = db.store()
+    await s.init()
+
+    # ---- 1. 截断判据（纯函数）----
+    def _msg(role: str, calls: list | None = None) -> object:
+        from backend.models.adapter import Message, ToolCall
+        if role == "assistant" and calls:
+            return Message.assistant(
+                "", tool_calls=[ToolCall(id=c, name="read_file", arguments_raw="{}") for c in calls]
+            )
+        return Message(role=role, content="x")
+
+    # 完整两轮：assistant(2 calls) + tool + tool + assistant
+    full = [_msg("user"), _msg("assistant", ["a", "b"]),
+            _msg("tool"), _msg("tool"), _msg("assistant")]
+    check(safe_branch_cut(full) == 5, f"★ 完整轮次全保留（{safe_branch_cut(full)}）")
+
+    # 缺一条 tool 结果：必须退回到 assistant 之前
+    gap = [_msg("user"), _msg("assistant", ["a", "b"]), _msg("tool")]
+    check(safe_branch_cut(gap) == 1, f"★★ 缺口处退回，不切在半组 tool_calls（{safe_branch_cut(gap)}）")
+
+    # 尾部只是一个普通 assistant，可安全保留
+    tail = [_msg("user"), _msg("assistant")]
+    check(safe_branch_cut(tail) == 2, "尾部普通 assistant 可保留")
+
+    # 空历史
+    check(safe_branch_cut([]) == 0, "空历史返回 0")
+
+    # ---- 2. 关系表读写 ----
+    await s.upsert_session(mk_session("s_branch"))
+    await s.insert_branch({
+        "node_id": "node_root", "session_id": "s_branch", "task_id": "t_root",
+        "parent_node_id": None, "parent_task_id": None, "from_seq": 0,
+        "label": "根",
+    })
+    await s.insert_branch({
+        "node_id": "node_b", "session_id": "s_branch", "task_id": "t_b",
+        "parent_node_id": "node_root", "parent_task_id": "t_root",
+        "from_seq": 2, "label": "试方案B",
+    })
+    rows = await s.list_branches("s_branch")
+    check(len(rows) == 2 and rows[0]["node_id"] == "node_root",
+          f"★ 分支按创建顺序读出（{len(rows)} 个）")
+    check((await s.get_branch("t_b"))["parent_node_id"] == "node_root",
+          "按 task_id 能查到父节点")
+    check(await s.list_branches("other_session") == [], "会话之间分支隔离")
+
+    # ---- 3. 端到端：从源任务派生 ----
+    # 源任务造完整历史：user / assistant(tool_call) / tool / assistant
+    await s.create_task({
+        "task_id": "t_src", "session_id": "s_branch", "goal": "原任务",
+        "status": "done", "workspace": db.dir, "created_at": time.time(),
+    })
+    src_entries = [
+        {"seq": 1, "role": "user", "content": "开始"},
+        {"seq": 2, "role": "assistant", "content": "调工具", "tool_calls_json":
+         '[{"id":"c1","name":"read_file","arguments_raw":"{}"}]'},
+        {"seq": 3, "role": "tool", "content": "结果", "tool_call_id": "c1"},
+        {"seq": 4, "role": "assistant", "content": "结论"},
+    ]
+    await s.append_history("t_src", src_entries)
+
+    # 故意从 seq=3 截（会切在完整边界），预期复制 3 条
+    prefix = await s.load_history_prefix("t_src", 3)
+    msgs = entries_to_messages(prefix)
+    check(len(prefix) == 3, "前缀读取按 seq 过滤")
+    check(safe_branch_cut(msgs) == 3, "★ 前缀本身无缺口，cut=3")
+
+    # 缺口场景：只请求到 seq=2 → cut 退到 1
+    prefix2 = await s.load_history_prefix("t_src", 2)
+    check(safe_branch_cut(entries_to_messages(prefix2)) == 1,
+          "★★ 请求到半组 tool_calls 时自动退到 1")
+
+    # ---- 4. scheduler：拒绝规则 + 成功派生 ----
+    sch = TaskScheduler(
+        store=s,
+        hub=EventHub(),
+        adapter=FakeAdapter(),
+        registry=build_default_registry(),
+        config=AgentConfig(),
+    )
+    try:
+        await sch.submit_branch(
+            source_task_id="t_src", from_seq=3, goal="分支任务",
+            session_id="s_branch", workspace="D:/wrong",
+        )
+        check(False, "★ 工作区不一致应被拒绝")
+    except Exception as exc:
+        check("工作区" in str(exc), f"★ 工作区不一致被拒绝（{str(exc)[:40]}）")
+
+    # 先把源任务临时改成 running，验证非终态拒绝
+    await s.save_task("t_src", status="running")
+    try:
+        await sch.submit_branch(
+            source_task_id="t_src", from_seq=2, goal="分支任务",
+            session_id="s_branch", workspace=db.dir,
+        )
+        check(False, "★ 运行中的任务不允许派生")
+    except Exception as exc:
+        check("已结束" in str(exc), f"★ 非终态任务被拒绝（{str(exc)[:40]}）")
+    await s.save_task("t_src", status="done")
+
+    # 成功派生：源任务已回到终态；工作区用临时目录（真实存在，避免后台噪音）
+    out = await sch.submit_branch(
+        source_task_id="t_src", from_seq=3, goal="换个思路",
+        session_id="s_branch", workspace=db.dir, label="方案B",
+    )
+    bid = out["task_id"]
+    check(out["copied_messages"] == 3, f"★ 复制 3 条前缀（{out['copied_messages']}）")
+    check(out["cut_at_seq"] == 3, f"★ 截止 seq=3（{out['cut_at_seq']}）")
+    bhist = await s.load_history(bid)
+    check([h["seq"] for h in bhist] == [1, 2, 3], "★★ 新任务历史 seq 从 1 重排")
+    check(bhist[-1]["content"] == "结果", "★ 前缀内容原样保留")
+    bt = await s.get_task(bid)
+    check(not bt.get("state_json"), "★★ 新任务 state_json 为空（状态全新）")
+    check(len(await s.load_history("t_src")) == 4, "★ 源任务历史一动不动")
+    bnode = await s.get_branch(bid)
+    check(bnode["parent_task_id"] == "t_src", "★ 分支节点记住了父任务")
+    check(bnode["from_seq"] == 3, "记住了从哪条消息分出来")
+
+    await s.close()
+
+
 async def test_event_archive(db: TmpDB) -> None:
     """
     事件流落盘（对比表 #49）。
@@ -2069,6 +2198,7 @@ async def test_projections(db: TmpDB) -> None:
 
 
 async def test_m1(db: TmpDB) -> None:
+    await test_branches(db)
     await test_task_history(db)
 
 

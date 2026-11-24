@@ -68,7 +68,8 @@ IDEM_MAX_ROWS = 1000
 # v4：新增 task_projections（会话投影，#51）——从事件流派生的可重建查询表
 # v5：投影表补 token 用量列（对比表 #4）——来自 llm.usage 事件
 # v6：投影表补墙钟分解列（对比表 #52）——llm_ms / tool_ms / first_token_ms
-SCHEMA_VERSION = 6
+# v7：会话分支关系表（#57）——只记"谁从谁分出来"，不复制消息或状态
+SCHEMA_VERSION = 7
 
 # 导出文件格式标识（改结构就换它，导入端据此拒绝旧文件）
 EXPORT_FORMAT = "loom.task.v1"
@@ -110,6 +111,32 @@ CREATE TABLE IF NOT EXISTS task_events (
   PRIMARY KEY (task_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_task_events_id ON task_events(id);
+"""
+
+# --------------------------------------------------------------------------- #
+# 会话分支关系表（v7，#57）
+# --------------------------------------------------------------------------- #
+# ★ 为什么单独一张表，而不是给 task_history 加 parent_id：
+#   Loom 的分支单位是**任务**（一次完整运行），不是单条消息。
+#   加在消息层会把"任务级分支"和"消息级父子"混成一团，语义不清。
+# ★ 为什么只存关系、不复制内容：
+#   消息还在 task_history（按 task_id 查），状态在新任务的 state_json。
+#   这张表回答的只有一句话："这个任务是从哪个任务的第几条消息分出来的"。
+BRANCHES_DDL = """
+CREATE TABLE IF NOT EXISTS session_branches (
+  node_id         TEXT PRIMARY KEY,
+  session_id      TEXT NOT NULL,
+  task_id         TEXT NOT NULL UNIQUE,
+  parent_node_id  TEXT,
+  parent_task_id  TEXT,
+  from_seq        INTEGER NOT NULL DEFAULT 0,
+  label           TEXT NOT NULL DEFAULT '',
+  created_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_branches_session
+  ON session_branches(session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_branches_parent
+  ON session_branches(parent_node_id);
 """
 
 # --------------------------------------------------------------------------- #
@@ -979,6 +1006,8 @@ class TaskStore:
                 conn.executescript(EVENTS_DDL)
                 # v4：投影表（#51）—— 新库走这条路径，必须一并建好
                 conn.executescript(PROJECTIONS_DDL)
+                # v7：分支表——同样必须在新库路径建，否则下面无条件补齐走不到
+                conn.executescript(BRANCHES_DDL)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 return
 
@@ -1037,6 +1066,9 @@ class TaskStore:
             # v4 才加的表（#51）；老库停在 v3 时上面两个迁移分支都不触发，
             # 必须在这里无条件补一次，否则启动后投影查询直接 "no such table"。
             conn.executescript(PROJECTIONS_DDL)
+
+            # ---- 补齐分支表（任何版本都跑一次，v7）----------------------------
+            conn.executescript(BRANCHES_DDL)
 
             # ---- v5 迁移：投影表补 token 列（对比表 #4）-----------------------
             # ★ 用"缺列就补"而不是 `if ver < 5`：
@@ -1121,6 +1153,77 @@ class TaskStore:
 
     async def count_tasks(self, session_id: str) -> int:
         return await asyncio.to_thread(self.count_tasks_sync, session_id)
+
+    # ===================================================================== #
+    # 会话分支（#57）
+    # ===================================================================== #
+    def insert_branch_sync(self, node: dict[str, Any]) -> str:
+        """
+        登记一个分支节点。`node_id` 由调用方生成（和 task_id 一一对应）。
+        """
+        node_id = str(node["node_id"])
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO session_branches
+                  (node_id, session_id, task_id, parent_node_id, parent_task_id,
+                   from_seq, label, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    node_id,
+                    str(node["session_id"]),
+                    str(node["task_id"]),
+                    node.get("parent_node_id") or None,
+                    node.get("parent_task_id") or None,
+                    int(node.get("from_seq", 0)),
+                    str(node.get("label") or ""),
+                    float(node.get("created_at") or time.time()),
+                ),
+            )
+        return node_id
+
+    async def insert_branch(self, node: dict[str, Any]) -> str:
+        return await asyncio.to_thread(self.insert_branch_sync, node)
+
+    def list_branches_sync(self, session_id: str) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM session_branches WHERE session_id = ? ORDER BY created_at",
+                (session_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    async def list_branches(self, session_id: str) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.list_branches_sync, session_id)
+
+    def get_branch_sync(self, task_id: str) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM session_branches WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    async def get_branch(self, task_id: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self.get_branch_sync, task_id)
+
+    def load_history_prefix_sync(
+        self, task_id: str, upto_seq: int
+    ) -> list[dict[str, Any]]:
+        """读 task_history 的 [1..upto_seq] 前缀，按 seq 升序。"""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT seq, role, content, reasoning, tool_call_id, tool_name,"
+                " tool_calls_json, created_at"
+                " FROM task_history WHERE task_id = ? AND seq <= ? ORDER BY seq ASC",
+                (task_id, int(upto_seq)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    async def load_history_prefix(
+        self, task_id: str, upto_seq: int
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self.load_history_prefix_sync, task_id, upto_seq)
 
     # ===================================================================== #
     # Task
@@ -1298,6 +1401,8 @@ class TaskStore:
                     ("events", "task_events"),
                     ("projections", "task_projections"),
                     ("history", "task_history"),
+                    # v7：分支关系也得跟着删，否则留一堆指向已删任务的孤儿节点
+                    ("branches", "session_branches"),
                 ):
                     counts[key] = int(
                         conn.execute(
