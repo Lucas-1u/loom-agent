@@ -1868,10 +1868,14 @@ async def test_branches(db: TmpDB) -> None:
         session_id="s_branch", workspace=db.dir, label="方案B",
     )
     bid = out["task_id"]
-    check(out["copied_messages"] == 3, f"★ 复制 3 条前缀（{out['copied_messages']}）")
+    check(out["copied_messages"] == 4, f"★ 3 条前缀 + 1 条回溯 goal（{out['copied_messages']}）")
+    check(out["goal_injected"] is True, "★★ 目标改写时自动注入原 goal")
     check(out["cut_at_seq"] == 3, f"★ 截止 seq=3（{out['cut_at_seq']}）")
     bhist = await s.load_history(bid)
-    check([h["seq"] for h in bhist] == [1, 2, 3], "★★ 新任务历史 seq 从 1 重排")
+    check([h["seq"] for h in bhist] == [1, 2, 3, 4], "★★ 新任务历史 seq 从 1 重排")
+    check("原始任务目标" in bhist[0]["content"] and "原任务" in bhist[0]["content"],
+          "★★ 第一条是回溯注入的原目标")
+    check(bhist[0]["role"] == "user", "注入的是 user 消息（模型能看懂）")
     check(bhist[-1]["content"] == "结果", "★ 前缀内容原样保留")
     bt = await s.get_task(bid)
     check(not bt.get("state_json"), "★★ 新任务 state_json 为空（状态全新）")
@@ -1879,6 +1883,15 @@ async def test_branches(db: TmpDB) -> None:
     bnode = await s.get_branch(bid)
     check(bnode["parent_task_id"] == "t_src", "★ 分支节点记住了父任务")
     check(bnode["from_seq"] == 3, "记住了从哪条消息分出来")
+
+    # 目标没改 → 不注入（新任务的 state.goal 里已经有了）
+    out2 = await sch.submit_branch(
+        source_task_id="t_src", from_seq=3, goal="原任务",
+        session_id="s_branch", workspace=db.dir,
+    )
+    h2 = await s.load_history(out2["task_id"])
+    check(out2["goal_injected"] is False, "★ 目标未改写时不重复注入")
+    check(len(h2) == 3, f"历史只有 3 条前缀（{len(h2)}）")
 
     await s.close()
 

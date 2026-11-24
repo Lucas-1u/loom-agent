@@ -339,6 +339,51 @@ export async function createTask(
   });
 }
 
+// --------------------------------------------------------------------------- //
+// 会话分支（#57）
+// --------------------------------------------------------------------------- //
+export interface BranchNode {
+  node_id: string;
+  session_id: string;
+  task_id: string;
+  parent_node_id: string | null;
+  parent_task_id: string | null;
+  from_seq: number;
+  label: string;
+  created_at: number;
+}
+
+export async function listBranches(sessionId: string): Promise<BranchNode[]> {
+  const r = await request<{ branches: BranchNode[] }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/branches`,
+  );
+  return r.branches ?? [];
+}
+
+export interface BranchResult extends TaskSnapshot {
+  node_id: string;
+  parent_task_id: string;
+  copied_messages: number;
+  cut_at_seq: number;
+  goal_injected: boolean;
+  history_messages: number;
+}
+
+export async function branchTask(
+  b: {
+    source_task_id: string;
+    from_seq: number;
+    session_id: string;
+    goal: string;
+    workspace: string;
+    label?: string;
+    mode?: SessionMode;
+    web_search?: boolean;
+  },
+): Promise<BranchResult> {
+  return request<BranchResult>("/api/tasks/branch", { method: "POST", body: b });
+}
+
 export interface TaskEventsResult {
   task_id: string;
   available: boolean;

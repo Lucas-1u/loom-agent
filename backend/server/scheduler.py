@@ -211,6 +211,33 @@ class TaskScheduler:
             raise SchedulerError("截断位置之前没有可用的完整轮次")
         kept = entries[:cut]
 
+        # ★ P2a：用户目标存在 `tasks.goal`，**不在 task_history 里**。
+        #   只复制消息前缀的话，模型拿到的是 plan JSON，根本不知道原任务要干什么 ——
+        #   真实端到端里它就回复过"拿不到原问题的上下文"。
+        #   所以回溯注入一条 user 消息，标清来源，避免和新目标混淆。
+        # ★ 不注入的两种情况：目标没改（新任务 state.goal 里已经有了）、
+        #   前缀第一条 user 消息已经带着同样的目标（避免重复）。
+        src_goal = str(src.get("goal") or "").strip()
+        goal_injected = False
+        if src_goal and src_goal != str(goal).strip():
+            first = kept[0] if kept else {}
+            already = (
+                first.get("role") == "user"
+                and src_goal in str(first.get("content") or "")
+            )
+            if not already:
+                kept = [{
+                    "seq": 0,
+                    "role": "user",
+                    "content": f"［原始任务目标，分支回溯注入］\n{src_goal}",
+                    "reasoning": "",
+                    "tool_call_id": "",
+                    "tool_name": "",
+                    "tool_calls_json": "",
+                    "created_at": time.time(),
+                }, *kept]
+                goal_injected = True
+
         task_id = f"task_{uuid.uuid4().hex[:10]}"
         node_id = f"node_{uuid.uuid4().hex[:10]}"
         now = time.time()
@@ -260,6 +287,9 @@ class TaskScheduler:
             "parent_task_id": source_task_id,
             "copied_messages": len(remapped),
             "cut_at_seq": kept[-1]["seq"],
+            # 注入的 goal 也进了历史，但它不是"从源任务复制的"，单独说明
+            "goal_injected": goal_injected,
+            "history_messages": len(remapped),
         }
 
     # ===================================================================== #

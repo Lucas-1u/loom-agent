@@ -3,6 +3,7 @@ import { AppHeader } from "./components/AppHeader";
 import { ChatView } from "./components/ChatView";
 import { ExecutionFlowView } from "./components/ExecutionFlowView";
 import { SessionSidebar } from "./components/SessionSidebar";
+import { BranchBar } from "./components/BranchBar";
 import { TaskComposer } from "./components/TaskComposer";
 import { WorkspaceSelector } from "./components/WorkspaceSelector";
 import { BackendBanner } from "./components/BackendBanner";
@@ -560,6 +561,17 @@ export default function App() {
         />
 
         <main className="flex min-w-0 flex-1 flex-col bg-ink-950">
+          {state.mode === "real" && (
+            <BranchBar
+              sessionId={state.activeSessionId ?? ""}
+              workspace={session?.workspace_path ?? ""}
+              tasks={tasks}
+              activeTaskId={state.activeTaskId ?? ""}
+              onSelectTask={(id) => dispatch({ type: "SET_ACTIVE_TASK", taskId: id })}
+              onBranched={(id) => dispatch({ type: "SET_ACTIVE_TASK", taskId: id })}
+              disabled={busy}
+            />
+          )}
           {state.viewMode === "chat" ? (
             <ChatView
               messages={messages}
