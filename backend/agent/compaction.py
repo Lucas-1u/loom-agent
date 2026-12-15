@@ -220,7 +220,18 @@ def build_state_block(state: TaskState) -> str:
         if cur is not None:
             lines.append(f"\n当前正在处理：步骤 {cur.index + 1} {cur.title}")
 
-    changed = [c.path for c in (state.audit or {}).get("changed", [])]
+    raw_changed = (state.audit or {}).get("changed") or []
+    changed: list[str] = []
+    for c in raw_changed:
+        p = c.get("path", "") if isinstance(c, dict) else getattr(c, "path", "")
+        if p:
+            changed.append(str(p))
+    if not changed and state.change_records:
+        seen_paths: set[str] = set()
+        for cr in state.change_records:
+            if cr.path and cr.path not in seen_paths:
+                seen_paths.add(cr.path)
+                changed.append(cr.path)
     if changed:
         lines.append("\n## 已改动的文件\n" + "\n".join(f"- {p}" for p in changed[:20]))
 
@@ -284,12 +295,21 @@ class ContextCompactor:
         self.summarizer = summarizer
 
     # ---- 触发判断 --------------------------------------------------------
-    def should_compact(self, messages: list[Message]) -> tuple[bool, str, ContextStats]:
+    def should_compact(
+        self,
+        messages: list[Message],
+        *,
+        history: list[Message] | None = None,
+    ) -> tuple[bool, str, ContextStats]:
         stats = measure(messages)
         if stats.chars > self.max_chars:
             return True, f"上下文超过阈值（{stats.chars} > {self.max_chars} 字符）", stats
-        # 单轮超长：早压一次，免得下一次请求直接撞墙
-        for turn in split_turns(messages):
+        # 单轮超长：只检查可被压缩的早期历史轮次，避免把开头的 system/RAG 归入首轮误触发，
+        # 也避免仅最近保留轮次超长时反复空转。
+        turn_source = history if history is not None else [m for m in messages if m.role != "system"]
+        turns = split_turns(turn_source)
+        compressible = turns[:-self.keep_recent_turns] if self.keep_recent_turns > 0 else turns
+        for turn in compressible:
             turn_chars = sum(len(m.content) for m in turn)
             if turn_chars > self.long_turn_chars:
                 return True, f"单轮内容过长（{turn_chars} 字符）", stats
@@ -307,6 +327,8 @@ class ContextCompactor:
         """
         把历史里较早的轮次压成「状态块 + 过程摘要」。
 
+        `before` 若传入必须与 `history` 同口径（默认 `None` 时内部按 `measure(history)` 计算），
+        以确保与 `outcome.after = measure(new_history)` 的收益对比口径一致。
         返回的 `new_history` 就是下一轮该用的历史。
         """
         outcome = CompactionOutcome(triggered=True, reason=reason)

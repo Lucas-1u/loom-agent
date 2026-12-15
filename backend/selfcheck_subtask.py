@@ -405,6 +405,152 @@ async def suite_failures(tmp: Path) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# [F] P0 §2.2：权限模式隔离 / 运行时模型同步 / spawn_parallel 注册
+# --------------------------------------------------------------------------- #
+async def suite_p0_2_2(tmp: Path) -> None:
+    print("\n[F] P0 §2.2：子任务权限隔离 / 运行时模型同步 / spawn_parallel 注册")
+
+    from backend.agent.state import RiskLevel
+    from backend.tools.base import Tool, ToolResult
+
+    class _DummyTool(Tool):
+        def __init__(self, name: str, risk: RiskLevel) -> None:
+            self.name = name
+            self.description = f"dummy {name}"
+            self.parameters = {"type": "object", "properties": {}}
+            self.risk = risk
+
+        async def run(self, args, ctx):  # type: ignore[override]
+            return ToolResult.success(self.name, "ok")
+
+    ws = tmp / "ws_p0_2_2"
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "src").mkdir(exist_ok=True)
+    (ws / "other").mkdir(exist_ok=True)
+    (ws / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "other" / "b.py").write_text("y = 2\n", encoding="utf-8")
+
+    db = tmp / "p0_2_2.db"
+    store = TaskStore(str(db))
+    await store.init()
+    await store.upsert_session({
+        "session_id": "s1", "title": "t", "workspace": str(ws),
+        "created_at": time.time(), "updated_at": time.time(),
+    })
+
+    # 1. 权限隔离防逃逸：父任务仅拿到剔除 desktop 与 web_search 的注册表
+    full_reg = build_default_registry(include_mutating=True)
+    full_reg.register(_DummyTool("desktop_fake", RiskLevel.WRITE), group="computer")
+    full_reg.register(_DummyTool("web_search", RiskLevel.READ), group="readonly")
+
+    child_seen_tools: list[str] = []
+    child_seen_mode: list[str] = []
+
+    class _InspectAdapter(RouterAdapter):
+        async def chat(self, messages, tools=None, *, temperature=None, max_tokens=None):  # type: ignore[override]
+            if any("检查子任务权限" in (m.content or "") for m in messages):
+                child_seen_tools[:] = [t.name for t in (tools or [])]
+                return ModelReply(content="子任务已检查。")
+            return await super().chat(messages, tools=tools, temperature=temperature, max_tokens=max_tokens)
+
+    sp_perm = SubtaskSpawner(
+        store=store,
+        adapter=_InspectAdapter({}),
+        registry=full_reg,
+        config=AgentConfig(use_plan_phase=False, use_reflect_phase=False, min_evidence=0),
+    )
+    from backend.tools.mutating.spawn_subtask import make as make_spawn
+    from backend.tools.mutating.spawn_parallel import make as make_spawn_parallel
+    full_reg.register(make_spawn(sp_perm), group="subagent")
+    full_reg.register(make_spawn_parallel(sp_perm), group="subagent")
+
+    parent_reg = full_reg.without("desktop_fake").without("web_search")
+    root_perm = "task_root_p0_perm"
+    await store.create_task({
+        "task_id": root_perm, "session_id": "s1", "goal": "权限隔离",
+        "status": "running", "workspace": str(ws),
+    })
+
+    # 父任务试图用 allowed_paths=["other"] 放宽父约束 ["src"]，且携带 forbidden_paths=["src/secret.py"]
+    parent_adapter = _InspectAdapter({
+        "权限隔离": [
+            ModelReply(tool_calls=[tc("p1", "spawn_subtask", {
+                "goal": "检查子任务权限",
+                "allowed_paths": ["other"],
+            })]),
+            ModelReply(content="父任务完成。"),
+        ],
+    })
+    sp_perm.adapter = parent_adapter
+
+    bus_p = EventBus()
+    evs_p = collect(bus_p)
+    core_p = AgentCore(
+        parent_adapter, parent_reg,
+        config=AgentConfig(max_turns=4, min_evidence=0, use_plan_phase=False, use_reflect_phase=False),
+        bus=bus_p, spawner=sp_perm,
+    )
+    await core_p.run(
+        "权限隔离", workspace=str(ws), task_id=root_perm,
+        allowed_paths=["src"], forbidden_paths=["src/secret.py"],
+        session_mode="workspace-write",
+    )
+    await bus_p.drain()
+
+    check("desktop_fake" not in child_seen_tools and "web_search" not in child_seen_tools,
+          f"★ 子任务未越权拿到 desktop_fake/web_search（工具数={len(child_seen_tools)}）")
+    # 查子任务快照：验证 session_mode / allowed_paths / forbidden_paths 继承且未放宽
+    all_tasks = await store.list_tasks("s1")
+    child_rows = [t for t in all_tasks if t.get("parent_task_id") == root_perm]
+    check(len(child_rows) == 1, f"★ 派生出 1 个子任务（实际 {len(child_rows)}）")
+    if child_rows:
+        child_full = await store.get_task(child_rows[0]["task_id"], with_state=True) or {}
+        st_json = child_full.get("state") or {}
+        child_seen_mode.append(str(st_json.get("session_mode") or ""))
+        check(st_json.get("session_mode") == "workspace-write",
+              f"★ 子任务继承父任务 session_mode（实际 {st_json.get('session_mode')}）")
+        check(st_json.get("allowed_paths") == ["src"],
+              f"★ 子任务无法通过 allowed_paths 放宽父约束（实际 {st_json.get('allowed_paths')}）")
+        check("src/secret.py" in (st_json.get("forbidden_paths") or []),
+              f"★ 子任务继承父任务 forbidden_paths（实际 {st_json.get('forbidden_paths')}）")
+
+    # 2. 动态模型配置同步：切换 adapter_factory 返回的新 adapter 后，子任务实际调用新 adapter
+    old_adapter = RouterAdapter({"测模型切换": [ModelReply(content="旧模型回答。")]})
+    new_adapter = RouterAdapter({"测模型切换": [ModelReply(content="新模型回答。")]})
+    active = {"cur": old_adapter}
+
+    sp_dyn = SubtaskSpawner(
+        store=store,
+        adapter=old_adapter,
+        registry=build_default_registry(include_mutating=False),
+        config=AgentConfig(use_plan_phase=False, use_reflect_phase=False, min_evidence=0),
+        adapter_factory=lambda model="": active["cur"],
+    )
+    root_dyn = "task_root_p0_dyn"
+    await store.create_task({
+        "task_id": root_dyn, "session_id": "s1", "goal": "动态模型",
+        "status": "running", "workspace": str(ws),
+    })
+    active["cur"] = new_adapter
+    res_dyn = await sp_dyn.spawn(goal="测模型切换", parent_task_id=root_dyn, workspace=str(ws))
+    check(res_dyn.ok and "新模型回答" in res_dyn.summary and len(old_adapter.calls) == 0,
+          f"★ 子任务通过 adapter_factory 使用切换后的新模型（summary={res_dyn.summary!r}）")
+
+    # 3. spawn_parallel 注册与视图过滤
+    reg_full = build_default_registry(include_mutating=True, spawner=sp_dyn)
+    reg_full.register(_DummyTool("desktop_click", RiskLevel.WRITE), group="computer")
+    check("spawn_subtask" in reg_full.names and "spawn_parallel" in reg_full.names,
+          "★ build_default_registry(spawner=...) 同时注册 spawn_subtask 与 spawn_parallel")
+    ro_view = reg_full.readonly_view()
+    check("spawn_subtask" not in ro_view.names and "spawn_parallel" not in ro_view.names,
+          "★ readonly_view() 剔除 spawn_subtask 与 spawn_parallel")
+    no_desk_view = reg_full.filter(names=[n for n in reg_full.names if "desktop" not in n])
+    check("spawn_subtask" in no_desk_view.names and "spawn_parallel" in no_desk_view.names
+          and "desktop_click" not in no_desk_view.names,
+          "★ 非 desktop 视图剔除 desktop_click 同时保留 spawn_subtask 与 spawn_parallel")
+
+
+# --------------------------------------------------------------------------- #
 # [E] 事件与契约
 # --------------------------------------------------------------------------- #
 def suite_events() -> None:
@@ -430,6 +576,7 @@ async def amain() -> int:
         await suite_spawn(tmp)
         await suite_security(tmp)
         await suite_failures(tmp)
+        await suite_p0_2_2(tmp)
         suite_events()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

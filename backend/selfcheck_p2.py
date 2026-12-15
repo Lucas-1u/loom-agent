@@ -274,6 +274,144 @@ async def model_rotation() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# P0 §2.3：流式路径 400 降级、建流重试与 stream_options.include_usage
+# --------------------------------------------------------------------------- #
+async def stream_resilience() -> None:
+    print("\n[S] 流式韧性（stream_options / 400 降级 / 建流重试 / 模型轮换）")
+
+    class _StreamDeltaObj:
+        def __init__(self, *, content: str | None = None, reasoning: str | None = None) -> None:
+            self.content = content
+            self.reasoning_content = reasoning
+            self.tool_calls = None
+
+    class _StreamChoiceObj:
+        def __init__(self, delta: _StreamDeltaObj | None, finish_reason: str | None = None) -> None:
+            self.delta = delta
+            self.finish_reason = finish_reason
+
+    class _StreamUsageObj:
+        def __init__(self, prompt: int, completion: int, reasoning: int = 0) -> None:
+            self.prompt_tokens = prompt
+            self.completion_tokens = completion
+            self.reasoning_tokens = reasoning
+
+    class _StreamChunkObj:
+        def __init__(self, choices: list[Any] | None = None, usage: Any = None) -> None:
+            self.choices = choices or []
+            self.usage = usage
+
+    class _FakeStream:
+        def __init__(self, chunks: list[Any]) -> None:
+            self._chunks = list(chunks)
+            self._idx = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._idx >= len(self._chunks):
+                raise StopAsyncIteration
+            c = self._chunks[self._idx]
+            self._idx += 1
+            return c
+
+        async def aclose(self) -> None:
+            return None
+
+    class _ScriptedCompletions:
+        def __init__(self, handler) -> None:
+            self._handler = handler
+            self.payloads: list[dict[str, Any]] = []
+
+        async def create(self, **payload):
+            self.payloads.append(dict(payload))
+            return self._handler(payload, len(self.payloads))
+
+    def _mk_stream_adapter(handler, models: list[str] | None = None) -> tuple[OpenAICompatAdapter, _ScriptedCompletions]:
+        ms = models or ["m-1", "m-2"]
+        ad = OpenAICompatAdapter(
+            provider="deepseek", model=ms[0], models=ms,
+            base_url="https://example.invalid/v1", api_key="sk-test",
+        )
+        comp = _ScriptedCompletions(handler)
+        c = type("C", (), {})()
+        c.completions = comp
+        ad._client = type("Client", (), {"chat": c})()
+        return ad, comp
+
+    # S1: 默认流式 payload 带 stream_options.include_usage=True 且可接住收尾帧 usage
+    ad1, comp1 = _mk_stream_adapter(lambda _p, _n: _FakeStream([
+        _StreamChunkObj([_StreamChoiceObj(_StreamDeltaObj(content="你好"), "stop")]),
+        _StreamChunkObj([], _StreamUsageObj(100, 20, 5)),
+    ]))
+    rep1 = await ad1.chat_stream_collect([Message.user("hi")])
+    check(comp1.payloads[0].get("stream_options") == {"include_usage": True},
+          f"★ 流式默认传 stream_options.include_usage=True（{comp1.payloads[0].get('stream_options')}）")
+    check(rep1.content == "你好" and rep1.prompt_tokens == 100 and rep1.completion_tokens == 20 and rep1.reasoning_tokens == 5,
+          f"★ 流式收尾 usage 正确收集（in={rep1.prompt_tokens}, out={rep1.completion_tokens}, r={rep1.reasoning_tokens}）")
+
+    # S2: 端点拒绝 stream_options 时自动剥离并记忆，下一轮不再白撞 400
+    def _h_reject_so(payload, _n):
+        if "stream_options" in payload:
+            raise RuntimeError("Error code: 400 - unknown parameter: stream_options")
+        return _FakeStream([_StreamChunkObj([_StreamChoiceObj(_StreamDeltaObj(content="降级成功"), "stop")])])
+
+    ad2, comp2 = _mk_stream_adapter(_h_reject_so)
+    rep2a = await ad2.chat_stream_collect([Message.user("hi")])
+    rep2b = await ad2.chat_stream_collect([Message.user("hi2")])
+    check(rep2a.content == "降级成功" and ad2._stream_options_unsupported is True,
+          "★ 端点拒绝 stream_options 时剥离重试成功并记录 unsupported")
+    check(len(comp2.payloads) == 3 and "stream_options" not in comp2.payloads[2],
+          f"★ 下一轮流式请求不再带 stream_options（共 {len(comp2.payloads)} 次请求）")
+
+    # S3: 流式建流遇间歇性 400（code 10005）同载荷重试一次恢复
+    def _h_flaky_400(_payload, n):
+        if n == 1:
+            raise RuntimeError("Error code: 400 - code 10005 invalid request")
+        return _FakeStream([_StreamChunkObj([_StreamChoiceObj(_StreamDeltaObj(content="抖动恢复"), "stop")])])
+
+    ad3, comp3 = _mk_stream_adapter(_h_flaky_400)
+    rep3 = await ad3.chat_stream_collect([Message.user("hi")])
+    check(rep3.content == "抖动恢复" and len(comp3.payloads) == 2,
+          f"★ 流式间歇性 400 同载荷重试恢复（调用 {len(comp3.payloads)} 次）")
+
+    # S4: 流式带 tools 遇参数 400 时剥离可选参数保留 tools 恢复
+    def _h_tool_400(payload, _n):
+        if "temperature" in payload:
+            raise RuntimeError("Error code: 400 - unsupported temperature")
+        return _FakeStream([_StreamChunkObj([_StreamChoiceObj(_StreamDeltaObj(content="剥参数恢复"), "stop")])])
+
+    ad4, comp4 = _mk_stream_adapter(_h_tool_400)
+    tool = ToolSpec("read_file", "read", {"type": "object", "properties": {}})
+    rep4 = await ad4.chat_stream_collect([Message.user("hi")], [tool])
+    check(rep4.content == "剥参数恢复" and "tools" in comp4.payloads[-1] and "temperature" not in comp4.payloads[-1],
+          "★ 流式带 tools 遇参数 400 剥离可选参数并保留 tools 成功")
+
+    # S5: 流式建流遇 429/503/timeout 可重试错误在第 1 次 attempt 重试恢复
+    def _h_retryable(_payload, n):
+        if n == 1:
+            raise RuntimeError("Error code: 429 - rate limit exceeded")
+        return _FakeStream([_StreamChunkObj([_StreamChoiceObj(_StreamDeltaObj(content="限流恢复"), "stop")])])
+
+    ad5, comp5 = _mk_stream_adapter(_h_retryable)
+    rep5 = await ad5.chat_stream_collect([Message.user("hi")])
+    check(rep5.content == "限流恢复" and len(comp5.payloads) == 2,
+          f"★ 流式建流遇 429 可重试错误自动重试第 2 次恢复（调用 {len(comp5.payloads)} 次）")
+
+    # S6: 流式建流遇额度不足时轮换模型，且不误标 _stream_options_unsupported
+    def _h_quota(payload, _n):
+        if payload.get("model") == "m-1":
+            raise RuntimeError("Error code: 400 - insufficient balance (quota exhausted)")
+        return _FakeStream([_StreamChunkObj([_StreamChoiceObj(_StreamDeltaObj(content="换模型成功"), "stop")])])
+
+    ad6, _ = _mk_stream_adapter(_h_quota, ["m-1", "m-2"])
+    rep6 = await ad6.chat_stream_collect([Message.user("hi")])
+    check(rep6.content == "换模型成功" and ad6.model == "m-2" and ad6._stream_options_unsupported is False,
+          f"★ 流式遇额度不足切到 m-2 且不误标 stream_options_unsupported（model={ad6.model}）")
+
+
+# --------------------------------------------------------------------------- #
 # 在线测试
 # --------------------------------------------------------------------------- #
 async def online(provider: str) -> None:
@@ -372,6 +510,7 @@ async def main() -> int:
 
     await offline()
     await model_rotation()
+    await stream_resilience()
     if args.online:
         await online(args.provider)
 

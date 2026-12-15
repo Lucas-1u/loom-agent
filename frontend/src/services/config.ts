@@ -53,12 +53,49 @@ export const ENDPOINTS = {
   // ---- 询问用户（ask_user）----
   userInput: (taskId: string) => `/api/tasks/${taskId}/user-input`,
 
+  // ---- 模型配置（2026-12-13）----
+  //   GET = 当前配置 + 供应商目录；PUT = 改；POST .../reset = 回 .env 默认值
+  llmSettings: "/api/settings/llm",
+  llmSettingsReset: "/api/settings/llm/reset",
+
   // ---- 统计（对比表 #52）----
   stats: "/api/stats",
 
   // ---- SSE ----
   stream: "/api/stream",
 } as const;
+
+/**
+ * 获取可选的本机访问令牌（P2 §4.3）：
+ *   1. Tauri WebView 初始化脚本注入的 `window.__LOOM_API_TOKEN__`
+ *   2. 新开独立窗口（如 stats / agent-tree）从 `window.opener` 继承
+ *   3. 构建/测试时显式配置的 `VITE_API_TOKEN`
+ */
+export function getApiToken(): string {
+  try {
+    const win = window as unknown as {
+      __LOOM_API_TOKEN__?: unknown;
+      opener?: { __LOOM_API_TOKEN__?: unknown } | null;
+    };
+    if (typeof win.__LOOM_API_TOKEN__ === "string" && win.__LOOM_API_TOKEN__) {
+      return win.__LOOM_API_TOKEN__;
+    }
+    const openerToken = win.opener?.__LOOM_API_TOKEN__;
+    if (typeof openerToken === "string" && openerToken) {
+      return openerToken;
+    }
+  } catch {
+    /* opener 不可访问或非浏览器测试环境，安全回落 */
+  }
+  const envTok = (import.meta.env.VITE_API_TOKEN as string | undefined) ?? "";
+  return envTok.trim();
+}
+
+/** 构造携带本机访问令牌的请求头（未启用令牌时返回空对象）。 */
+export function authHeaders(): Record<string, string> {
+  const token = getApiToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
 
 /** 拼成完整 URL 的小工具（避免各处手写字符串拼接） */
 export function url(path: string): string {

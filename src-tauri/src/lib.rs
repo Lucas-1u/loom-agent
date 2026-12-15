@@ -37,6 +37,23 @@ pub fn run() {
 
       println!("[loom] 后端已就绪（8765）");
 
+      // 在任意前端脚本执行之前，向主窗口注入一次性本机访问令牌（P2 §4.3）
+      let win_cfg = app
+        .config()
+        .app
+        .windows
+        .first()
+        .expect("tauri.conf.json 缺少窗口配置")
+        .clone();
+      let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &win_cfg)?;
+      if let Some(token) = backend_proc.api_token() {
+        let token_json = serde_json::to_string(token)?;
+        builder = builder.initialization_script(&format!(
+          "window.__LOOM_API_TOKEN__ = {token_json};"
+        ));
+      }
+      builder.build()?;
+
       // 存入 state，保活句柄；应用退出时 Drop 自动 kill
       app.manage(AppState {
         _backend: Mutex::new(backend_proc),

@@ -1422,7 +1422,7 @@ async def test_agent_loop(sb: Sandbox) -> None:
             ModelReply(content='{"progress":"已读到源码","next_action":"finish","done":true}'),
         ]
     )
-    cfg = AgentConfig(max_turns=10, min_evidence=1)
+    cfg = AgentConfig(max_turns=10, min_evidence=1, reflect_mode="always")
     core = AgentCore(adapter, reg, config=cfg, bus=bus)
     events = collect(bus)
 
@@ -1527,7 +1527,7 @@ async def test_final_answer_synthesis(sb: Sandbox) -> None:
             ModelReply(content=REAL_ANSWER),
         ]
     )
-    cfg = AgentConfig(max_turns=10, min_evidence=1)
+    cfg = AgentConfig(max_turns=10, min_evidence=1, reflect_mode="always")
     core = AgentCore(adapter, reg, config=cfg, bus=bus)
     events = collect(bus)
 
@@ -1584,7 +1584,7 @@ async def test_final_answer_synthesis(sb: Sandbox) -> None:
             ModelError("收尾调用模拟失败", kind="server_error", retryable=True),
         ]
     )
-    core2 = AgentCore(adapter2, reg, config=AgentConfig(max_turns=10, min_evidence=1), bus=bus2)
+    core2 = AgentCore(adapter2, reg, config=AgentConfig(max_turns=10, min_evidence=1, reflect_mode="always"), bus=bus2)
     events2 = collect(bus2)
     state2 = await core2.run("分析这个项目", workspace=sb.dir)
     await bus2.drain()
@@ -1622,7 +1622,7 @@ async def test_approval_in_loop(sb: Sandbox) -> None:
             ModelReply(content='{"progress":"已写入","next_action":"finish","done":true}'),
         ]
     )
-    core1 = AgentCore(adapter1, reg, config=AgentConfig(max_turns=6, min_evidence=0), bus=bus1)
+    core1 = AgentCore(adapter1, reg, config=AgentConfig(max_turns=6, min_evidence=0, reflect_mode="always"), bus=bus1)
     ev1 = collect(bus1)
 
     st1 = await core1.run("创建 hello.py", workspace=sb.dir)
@@ -2878,7 +2878,7 @@ async def test_scope_audit(sb: Sandbox) -> None:
     st3.baseline_files = scan_tree(sb.dir)
     Path(sb.dir, "sneaky.txt").write_text("命令副作用\n", encoding="utf-8")
     core3 = AgentCore(FakeAdapter([]), build_default_registry(), bus=EventBus())
-    audit3 = core3._ensure_audit(st3)
+    audit3 = await core3._ensure_audit(st3)
     hit = [c for c in audit3["changed"] if c["path"] == "sneaky.txt"]
     check(bool(hit) and hit[0]["via"] == "unattributed",
           f"★ 没有工具留痕的改动标为来源不明（{hit}）")
@@ -3028,6 +3028,11 @@ async def main() -> int:
         await test_graph_engine(sb)
         await test_tool_chain_m21(sb)
         await test_history_task_id_m21(sb)
+        await test_fast_path_and_ondemand_reflect(sb)
+        await test_context_kv_cache_prefix(sb)
+        await test_async_audit_nonblocking(sb)
+        await test_arch_boundaries_and_core_slimming(sb)
+        await test_view_image_and_unified_vision(sb)
     finally:
         sb.cleanup()
 
@@ -3639,7 +3644,7 @@ async def test_reflect_no_progress(sb: Sandbox) -> None:
     bus1 = EventBus()
     ev1 = collect(bus1)          # ★ 必须在 run 之前订阅，否则收不到事件
     st1 = await AgentCore(ad1, reg(), config=AgentConfig(
-        max_turns=8, min_evidence=0, use_plan_phase=False), bus=bus1).run(
+        max_turns=8, min_evidence=0, use_plan_phase=False, reflect_mode="always"), bus=bus1).run(
         "看看 main.py", workspace=sb.dir)
     await bus1.drain()
     check(st1.status is TaskStatus.DONE, f"正常 REFLECT 流程完成（{st1.status.value}）")
@@ -3983,24 +3988,130 @@ async def test_compaction(sb: Sandbox) -> None:
           "★ 压缩后的第一条是状态块")
 
     # ---- 5. 摘要失败 → 降级但不丢权威状态 ----
+    (Path(sb.dir) / "compact_long.py").write_text(
+        "\n".join(f"val_{i} = {i}  # padding line for compaction gain" for i in range(30)),
+        encoding="utf-8",
+    )
     core3 = _SummaryCore(
         FakeAdapter([
-            ModelReply(tool_calls=[tc("j1", "read_file", {"path": "main.py"})]),
+            ModelReply(tool_calls=[tc("j1", "read_file", {"path": "compact_long.py"})]),
             ModelReply(tool_calls=[tc("j2", "list_files", {"path": "."})]),
             ModelReply(content="好了。"),
         ]),
         build_default_registry(),
-        config=AgentConfig(max_turns=8, min_evidence=0, use_reflect_phase=False,
+        config=AgentConfig(max_turns=8, min_evidence=0, use_plan_phase=False,
+                           use_reflect_phase=False,
                            compact_max_chars=300, compact_keep_turns=1),
         bus=EventBus(),
     )
     core3.summary_text = None          # 摘要失败
-    st3 = await core3.run("读一下 main.py", workspace=sb.dir)
+    st3 = await core3.run("读一下 compact_long.py", workspace=sb.dir)
     rec3 = (st3.compaction_log or [{}])[-1]
+    check(rec3.get("triggered") is True, "★ 摘要失败时压缩仍触发")
     check(rec3.get("degraded") is True, "★ 摘要失败标记为降级")
     check("任务状态" in (core3._history[0].content if core3._history else ""),
           "★ 降级后仍保留权威状态块")
     check(st3.status is TaskStatus.DONE, "★ 摘要失败不影响任务完成")
+
+    # ---- 6. P0 §2.1 回归：dict changed / 触发口径 / 收益口径 / 端到端审计后压缩 ----
+    st_dict = TaskState(goal="修复字典审计兼容性", workspace=sb.dir)
+    st_dict.audit = {"changed": [{"path": "src/a.py", "kind": "modified", "via": "tool"}]}
+    block_dict = build_state_block(st_dict)
+    check("src/a.py" in block_dict, "★ build_state_block 兼容 state.audit['changed'] 的 dict 元素")
+
+    from backend.agent.state import ChangeRecord
+    st_cr = TaskState(goal="无 audit 时从 change_records 兜底", workspace=sb.dir)
+    st_cr.audit = None
+    st_cr.change_records = [ChangeRecord(path="src/b.py", action="edit", turn=1)]
+    block_cr = build_state_block(st_cr)
+    check("src/b.py" in block_cr, "★ build_state_block 在 audit 为空时可由 change_records 兜底")
+
+    comp_scope = ContextCompactor(
+        max_chars=50_000, keep_recent_turns=1, long_turn_chars=500, min_gain_ratio=0.15,
+    )
+    big_sys = M.system("S" * 1200)
+    short_hist = [
+        M.assistant("a1"),
+        M.tool_result("c1", "read_file", "ok"),
+        M.assistant("a2"),
+        M.tool_result("c2", "read_file", "ok"),
+    ]
+    need_sys, _, _ = comp_scope.should_compact([big_sys] + short_hist, history=short_hist)
+    check(not need_sys, "★ system/RAG 超 long_turn_chars 且总量未超限 → 不误触发单轮压缩")
+
+    hist_recent_big = [
+        M.assistant("a1"),
+        M.tool_result("c1", "read_file", "short"),
+        M.assistant("a2"),
+        M.tool_result("c2", "read_file", "R" * 800),
+    ]
+    need_recent, _, _ = comp_scope.should_compact(
+        [M.system("sys")] + hist_recent_big, history=hist_recent_big,
+    )
+    check(not need_recent, "★ 仅最近保留轮次超 long_turn_chars（总量未超限）→ 不空转触发压缩")
+
+    hist_old_big = [
+        M.assistant("a1"),
+        M.tool_result("c1", "read_file", "O" * 800),
+        M.assistant("a2"),
+        M.tool_result("c2", "read_file", "short"),
+    ]
+    need_old, _, _ = comp_scope.should_compact(
+        [M.system("sys")] + hist_old_big, history=hist_old_big,
+    )
+    check(need_old, "★ 早期可压缩轮次超 long_turn_chars → 正确触发压缩")
+
+    tiny_hist = [
+        M.assistant("a1"),
+        M.tool_result("c1", "read_file", "x"),
+        M.assistant("a2"),
+        M.tool_result("c2", "read_file", "y"),
+    ]
+    outcome_gain = await comp_scope.compact(st_dict, tiny_hist, reason="test")
+    check(
+        outcome_gain.triggered is False and outcome_gain.new_history == tiny_hist,
+        "★ 压缩后体积未缩减或收益不足 min_gain_ratio → 放弃压缩并保持原历史",
+    )
+
+    class _PreAuditSummaryCore(_SummaryCore):
+        async def _prepare_messages(self, state, **kw):
+            if len(self._history) >= 3 and not state.audit:
+                state.audit = {"changed": [{"path": "src/audited.py", "kind": "modified", "via": "tool"}]}
+            return await super()._prepare_messages(state, **kw)
+
+    core_audit = _PreAuditSummaryCore(
+        FakeAdapter([
+            ModelReply(tool_calls=[tc("a1", "read_file", {"path": "compact_long.py"})]),
+            ModelReply(tool_calls=[tc("a2", "list_files", {"path": "."})]),
+            ModelReply(content="审计后压缩完成。"),
+        ]),
+        build_default_registry(),
+        config=AgentConfig(max_turns=6, min_evidence=0, use_plan_phase=False,
+                           use_reflect_phase=False,
+                           compact_max_chars=400, compact_keep_turns=1),
+        bus=EventBus(),
+    )
+    st_audit = await core_audit.run("读 compact_long.py", workspace=sb.dir)
+    triggered_audit = [c for c in st_audit.compaction_log if c.get("triggered")]
+    check(
+        st_audit.status is TaskStatus.DONE and bool(triggered_audit),
+        "★ 端到端：state.audit['changed'] 含 dict 时触发压缩不崩溃且任务完成",
+    )
+    if triggered_audit:
+        last_rec = triggered_audit[-1]
+        check(
+            last_rec["before"]["chars"] < st_audit.context_peak_chars
+            and last_rec["after"]["chars"] < last_rec["before"]["chars"],
+            f"★ 压缩记录 before/after 均按 history 口径统计且真实缩减"
+            f"（{last_rec['before']['chars']} → {last_rec['after']['chars']} < 峰值 {st_audit.context_peak_chars}）",
+        )
+        check(
+            "src/audited.py" in (core_audit._history[0].content if core_audit._history else ""),
+            "★ 端到端压缩后的状态块包含 audit['changed'] 里的 dict 路径",
+        )
+    else:
+        check(False, "★ 压缩记录 before/after 口径校验（未触发压缩）")
+        check(False, "★ 端到端状态块包含 dict 路径（未触发压缩）")
 
 
 
@@ -4334,10 +4445,14 @@ async def test_m1_orchestrator_and_history(sb: Sandbox) -> None:
 
     # ---- 6. 压缩 marker 进入持久化日志 ----
     sink3 = MemoryHistorySink()
+    (Path(sb.dir) / "m_compact.py").write_text(
+        "\n".join(f"item_{i} = {i}  # compaction marker payload" for i in range(30)),
+        encoding="utf-8",
+    )
     core6 = _SummaryCore(
         FakeAdapter([
             ModelReply(content='{"steps":[{"title":"a"}],"note":""}'),
-            ModelReply(tool_calls=[tc("m3", "read_file", {"path": "m1.py"})]),
+            ModelReply(tool_calls=[tc("m3", "read_file", {"path": "m_compact.py"})]),
             ModelReply(tool_calls=[tc("m4", "list_files", {"path": "."})]),
             ModelReply(content="做完了。"),
         ]),
@@ -4347,7 +4462,7 @@ async def test_m1_orchestrator_and_history(sb: Sandbox) -> None:
         bus=EventBus(),
         history_sink=sink3,
     )
-    st6 = await core6.run("读 m1.py", workspace=sb.dir)
+    st6 = await core6.run("读 m_compact.py", workspace=sb.dir)
     all_entries = sink3.by_task.get(st6.task_id, [])
     check(any("上下文已压缩" in str(e.get("content")) for e in all_entries),
           "★ 压缩事件以 marker 形式进入持久化日志")
@@ -5014,6 +5129,770 @@ async def test_history_task_id_m21(sb: Sandbox) -> None:
     check(len(rows) >= 3, f"★ 历史挂在同一个 task_id 下（{len(rows)} 条）")
     check(await store.load_history(st.task_id) == rows, "★ 换成 state.task_id 也能查到同一批")
     await store.close()
+
+
+async def test_fast_path_and_ondemand_reflect(sb: Sandbox) -> None:
+    """[P1-3.1] 轻量对话 Fast-Path 与 REFLECT 按需触发。"""
+    print("\n[P1-3.1] 轻量对话 Fast-Path 与按需 REFLECT")
+    from backend.agent.intent import classify_intent
+
+    # ---- 1. 意图识别：chat 正例与硬否定守卫 ----
+    chat_positives = [
+        "只回答一句话：1+1等于几",
+        "你好",
+        "1+1=?",
+        "什么是快速排序？",
+        "请把 hello world 翻译成中文",
+    ]
+    for g in chat_positives:
+        res = classify_intent(g)
+        check(res.intent == "chat", f"★ 识别为 chat：{g!r}（实际 {res.intent}）")
+
+    chat_negatives = [
+        "解释一下 main.py 是干什么的",
+        "分析这个项目的技术栈",
+        "处理一下这个东西",
+        "创建 hello.py",
+        "联网搜索今天的天气",
+        "截屏看看桌面上有什么",
+        "阈值是多少",
+        "alpha 是什么",
+    ]
+    for g in chat_negatives:
+        res = classify_intent(g)
+        check(res.intent != "chat", f"★ 不误判为 chat：{g!r}（实际 {res.intent}）")
+
+    # ---- 2. Fast-Path 端到端（Graph + Legacy 双引擎，挂真 usable KnowledgeBase 替身）----
+    class _StubKB:
+        usable = True
+
+        def __init__(self) -> None:
+            self.index_calls = 0
+            self.retrieve_calls = 0
+            self.config = type("Cfg", (), {"top_k": 3})()
+
+        def ensure_indexed(self, ws: str):
+            self.index_calls += 1
+            return type("Stats", (), {"to_dict": lambda s: {}})()
+
+        def retrieve(self, ws: str, query: str, *, k: int = 3):
+            self.retrieve_calls += 1
+            return type("Out", (), {"hits": [], "found": 0, "chars": 0, "elapsed_ms": 0,
+                                    "reason": "no_hit", "retrieval": "keyword", "degraded": "",
+                                    "to_event": lambda s: {}})()
+
+    reg = build_default_registry()
+    for orch in ("graph", "legacy"):
+        kb = _StubKB()
+        bus = EventBus()
+        evs = collect(bus)
+        ad = FakeAdapter([ModelReply(content="2")])
+        core = AgentCore(
+            ad, reg,
+            config=AgentConfig(
+                max_turns=10, min_evidence=1,
+                use_plan_phase=True, use_reflect_phase=True,
+                orchestrator=orch,
+            ),
+            bus=bus,
+            knowledge=kb,
+        )
+        st = await core.run("只回答一句话：1+1等于几", workspace=sb.dir)
+        await bus.drain()
+        ev_types = {e.type for e in evs}
+        check(len(ad.calls) == 1, f"★ [{orch}] Fast-Path 仅 1 次 LLM 调用（实际 {len(ad.calls)}）")
+        check(EventType.PLAN.value not in ev_types and EventType.REFLECT.value not in ev_types,
+              f"★ [{orch}] Fast-Path 跳过 PLAN 与 REFLECT（events={sorted(ev_types)}）")
+        check(kb.index_calls == 0 and kb.retrieve_calls == 0
+              and EventType.RAG_RETRIEVE.value not in ev_types,
+              f"★ [{orch}] Fast-Path 跳过自动 RAG（index={kb.index_calls}, retrieve={kb.retrieve_calls}）")
+        check(st.baseline_files == {} and st.status == TaskStatus.DONE,
+              f"★ [{orch}] Fast-Path 跳过初始 scan_tree 且正常 DONE（status={st.status.value}）")
+        check(st.final_answer.strip() == "2" and "机器判定" not in st.final_answer,
+              f"★ [{orch}] Fast-Path 答复干净不附带机器判定（{st.final_answer!r}）")
+
+    # ---- 3. Fast-Path 兜底：非 chat 任务按原路径规划执行；chat 任务意外调工具时懒补采 baseline_files ----
+    bus_tool = EventBus()
+    ad_tool = FakeAdapter([
+        ModelReply(content='{"steps":[{"title":"列目录"}],"note":""}'),
+        ModelReply(tool_calls=[tc("ft1", "list_files", {"path": "."})]),
+        ModelReply(content="目录里有 main.py 等文件。"),
+    ])
+    core_tool = AgentCore(
+        ad_tool, reg,
+        config=AgentConfig(max_turns=6, min_evidence=1, use_plan_phase=True, use_reflect_phase=True),
+        bus=bus_tool,
+    )
+    st_tool = await core_tool.run("你好，其实我想看一下有哪些", workspace=sb.dir)
+    check(st_tool.intent != "chat" and st_tool.status == TaskStatus.DONE and len(st_tool.tool_events) >= 1,
+          "★ 非纯对话任务不走 Fast-Path 且正常完成")
+
+    # 若确认为 chat 但模型仍主动调工具 → 懒补采 baseline_files
+    bus_chat_tool = EventBus()
+    ad_ct = FakeAdapter([
+        ModelReply(tool_calls=[tc("ct1", "list_files", {"path": "."})]),
+        ModelReply(content="好，看完了。"),
+    ])
+    core_ct = AgentCore(
+        ad_ct, reg,
+        config=AgentConfig(max_turns=8, min_evidence=1, use_plan_phase=True, use_reflect_phase=True),
+        bus=bus_chat_tool,
+    )
+    st_ct = await core_ct.run("1+1等于几？", workspace=sb.dir)
+    check(st_ct.intent == "chat" and bool(st_ct.baseline_files) and st_ct.status == TaskStatus.DONE,
+          f"★ chat 任务若调工具会懒补采 baseline_files（{len(st_ct.baseline_files)} 个文件）")
+
+    # ---- 4. 按需 REFLECT（reflect_mode="auto", reflect_every_n_turns=3）----
+    # 4a) 2 轮无错工具调用（剩余轮次充裕）→ 0 次 REFLECT
+    bus_2t = EventBus()
+    evs_2t = collect(bus_2t)
+    ad_2t = FakeAdapter([
+        ModelReply(content='{"steps":[{"title":"列目录"},{"title":"读文件"}],"note":""}'),
+        ModelReply(tool_calls=[tc("r1", "list_files", {"path": "."})]),
+        ModelReply(tool_calls=[tc("r2", "read_file", {"path": "main.py"})]),
+        ModelReply(content="分析完成：main.py 是 FastAPI。"),
+    ])
+    core_2t = AgentCore(
+        ad_2t, reg,
+        config=AgentConfig(
+            max_turns=12, min_evidence=1,
+            use_plan_phase=True, use_reflect_phase=True,
+            reflect_mode="auto", reflect_every_n_turns=3,
+        ),
+        bus=bus_2t,
+    )
+    st_2t = await core_2t.run("分析这个项目的代码", workspace=sb.dir)
+    await bus_2t.drain()
+    check(st_2t.status == TaskStatus.DONE and len(st_2t.reflections) == 0
+          and not any(e.type == EventType.REFLECT.value for e in evs_2t),
+          f"★ 2 轮无错且余量充裕 → 0 次 REFLECT（calls={len(ad_2t.calls)}, reflections={len(st_2t.reflections)}）")
+
+    # 4b) 连续出错 2 次（consecutive_errors >= 2）→ 触发 REFLECT
+    bus_err = EventBus()
+    evs_err = collect(bus_err)
+    ad_err = FakeAdapter([
+        ModelReply(content='{"steps":[{"title":"读文件"}],"note":""}'),
+        ModelReply(tool_calls=[tc("e1", "read_file", {"path": "missing_1.py"})]),
+        ModelReply(tool_calls=[tc("e2", "read_file", {"path": "missing_2.py"})]),
+        ModelReply(content='{"progress":"连续找不到文件","next_action":"列目录确认","done":false}'),
+        ModelReply(tool_calls=[tc("e3", "list_files", {"path": "."})]),
+        ModelReply(content="已排查清楚。"),
+    ])
+    core_err = AgentCore(
+        ad_err, reg,
+        config=AgentConfig(
+            max_turns=12, min_evidence=0,
+            use_plan_phase=True, use_reflect_phase=True,
+            reflect_mode="auto", reflect_every_n_turns=10,
+        ),
+        bus=bus_err,
+    )
+    st_err = await core_err.run("排查一下代码报错原因", workspace=sb.dir)
+    await bus_err.drain()
+    check(len(st_err.reflections) == 1 and st_err.status == TaskStatus.DONE,
+          f"★ 连续出错 2 次触发按需 REFLECT（reflections={len(st_err.reflections)}）")
+
+    # 4c) 剩余轮次 <= 3 → 触发 REFLECT
+    bus_low = EventBus()
+    ad_low = FakeAdapter([
+        ModelReply(content='{"steps":[{"title":"读文件"}],"note":""}'),
+        ModelReply(tool_calls=[tc("l1", "list_files", {"path": "."})]),
+        ModelReply(content='{"progress":"快到上限","next_action":"收尾","done":true}'),
+        ModelReply(content="预算紧张下已完成总结。"),
+    ])
+    core_low = AgentCore(
+        ad_low, reg,
+        config=AgentConfig(
+            max_turns=5, min_evidence=1,
+            use_plan_phase=True, use_reflect_phase=True,
+            reflect_mode="auto", reflect_every_n_turns=10,
+        ),
+        bus=bus_low,
+    )
+    st_low = await core_low.run("分析这个项目的结构", workspace=sb.dir)
+    check(len(st_low.reflections) == 1 and st_low.status == TaskStatus.DONE,
+          f"★ 剩余轮次 <= 3 触发按需 REFLECT 并收敛（reflections={len(st_low.reflections)}）")
+
+    # 4d) 连续 3 轮工具达到 reflect_every_n_turns=3 → 触发 REFLECT 并清零计数
+    bus_iv = EventBus()
+    ad_iv = FakeAdapter([
+        ModelReply(content='{"steps":[{"title":"逐步排查"}],"note":""}'),
+        ModelReply(tool_calls=[tc("v1", "list_files", {"path": "."})]),
+        ModelReply(tool_calls=[tc("v2", "read_file", {"path": "main.py"})]),
+        ModelReply(tool_calls=[tc("v3", "read_file", {"path": "README.md"})]),
+        ModelReply(content='{"progress":"已读3轮","next_action":"finish","done":true}'),
+        ModelReply(content="间隔反思后完成分析。"),
+    ])
+    core_iv = AgentCore(
+        ad_iv, reg,
+        config=AgentConfig(
+            max_turns=15, min_evidence=1,
+            use_plan_phase=True, use_reflect_phase=True,
+            reflect_mode="auto", reflect_every_n_turns=3,
+        ),
+        bus=bus_iv,
+    )
+    st_iv = await core_iv.run("分析这个项目的文档与代码", workspace=sb.dir)
+    check(len(st_iv.reflections) == 1 and core_iv._tool_turns_since_reflect == 0 and st_iv.status == TaskStatus.DONE,
+          f"★ 达到 reflect_every_n_turns=3 触发按需 REFLECT 并清零计数（reflections={len(st_iv.reflections)}）")
+
+
+async def test_context_kv_cache_prefix(sb: Sandbox) -> None:
+    """[P1-3.2] 上下文排版（稳定 → 易变）与多轮 KV Prompt Cache 前缀稳定性。"""
+    print("\n[P1-3.2] 上下文排版与 KV Prompt Cache 前缀稳定")
+    import shutil
+
+    cb = ContextBuilder()
+    st = TaskState(goal="分析项目结构", workspace=sb.dir)
+    st.rag_context_block = "## 项目资料\n[1] README.md:1-5\n项目说明"
+    st.set_plan([PlanStep(0, "列目录"), PlanStep(1, "读文件")], note="按序执行")
+    st.turn = 1
+    hist = [
+        Message.assistant("先看目录"),
+        Message.tool_result("c1", "list_files", "a.py\nb.py"),
+    ]
+
+    # ---- 1. 严格从稳定到易变的排版顺序 ----
+    msgs = cb.build(
+        st,
+        system_prompt="SYS",
+        history=hist,
+        include_plan=True,
+        include_reminder=True,
+        phase_hint="ACT_HINT",
+    )
+    check(
+        len(msgs) == 7
+        and msgs[0].content == "SYS"
+        and msgs[1].role == "user" and msgs[1].content == "分析项目结构"
+        and msgs[2].content == st.rag_context_block
+        and msgs[3].content == "先看目录"
+        and msgs[4].role == "tool" and msgs[4].content == "a.py\nb.py"
+        and "当前计划" in msgs[5].content and "当前进度" in msgs[5].content
+        and msgs[6].content == "ACT_HINT",
+        "★ 排版顺序为 system → goal → knowledge → history → (plan+progress) → phase_hint",
+    )
+
+    # ---- 2. 计划状态变化与轮次推进不破坏前缀 ----
+    st.plan[0].status = StepStatus.IN_PROGRESS
+    st.turn = 2
+    hist.extend([
+        Message.assistant("再读 a.py"),
+        Message.tool_result("c2", "read_file", "print('a')\n" * 5),
+    ])
+    msgs_t1 = cb.build(
+        st, system_prompt="SYS", history=hist,
+        include_plan=True, include_reminder=True, phase_hint="ACT_HINT",
+    )
+
+    st.plan[0].status = StepStatus.DONE
+    st.plan[1].status = StepStatus.IN_PROGRESS
+    st.turn = 3
+    hist.extend([
+        Message.assistant("再读 b.py"),
+        Message.tool_result("c3", "read_file", "print('b')\n" * 5),
+    ])
+    msgs_t2 = cb.build(
+        st, system_prompt="SYS", history=hist,
+        include_plan=True, include_reminder=True, phase_hint="ACT_HINT",
+    )
+    prefix_len_t1 = len(msgs_t1) - 2
+    check(
+        [m.to_dict() for m in msgs_t1[:prefix_len_t1]]
+        == [m.to_dict() for m in msgs_t2[:prefix_len_t1]],
+        "★ 计划步骤 [ ]→[→]→[x] 与轮次推进后，history 及之前前缀逐字节完全一致",
+    )
+    check(
+        "[x] 1. 列目录" in msgs_t2[-2].content and "[→] 2. 读文件" in msgs_t2[-2].content,
+        "★ 动态尾部正确反映最新计划进度",
+    )
+
+    # ---- 3. 超过 3 次工具调用不再每轮滑动截断历史 ----
+    st_s = TaskState(goal="读多个大文件", workspace=sb.dir)
+    hist4: list[Message] = []
+    for i in range(4):
+        hist4.append(Message.assistant(f"第{i}轮"))
+        hist4.append(Message.tool_result(f"t{i}", "read_file", f"HEAD_{i}_" + ("Y" * 1200)))
+    hist5 = list(hist4) + [
+        Message.assistant("第4轮"),
+        Message.tool_result("t4", "read_file", "HEAD_4_" + ("Y" * 1200)),
+    ]
+    msgs_4 = cb.build(st_s, system_prompt="SYS", history=hist4,
+                      include_plan=False, include_reminder=True, phase_hint="ACT")
+    msgs_5 = cb.build(st_s, system_prompt="SYS", history=hist5,
+                      include_plan=False, include_reminder=True, phase_hint="ACT")
+    p4 = len(msgs_4) - 2
+    check(
+        [m.to_dict() for m in msgs_4[:p4]] == [m.to_dict() for m in msgs_5[:p4]]
+        and all("被压缩" not in m.content for m in msgs_5[:p4]),
+        "★ 第 4/5 次长工具调用前缀字节一致且不触发静默滑动截断",
+    )
+
+    # ---- 4. 固定检查点边界与显式滑动模式兼容 ----
+    msgs_ckpt4 = cb.build(
+        st_s, system_prompt="SYS", history=hist4,
+        include_plan=False, include_reminder=True, phase_hint="ACT",
+        compress_before_idx=4,
+    )
+    msgs_ckpt5 = cb.build(
+        st_s, system_prompt="SYS", history=hist5,
+        include_plan=False, include_reminder=True, phase_hint="ACT",
+        compress_before_idx=4,
+    )
+    truncated_n = sum(1 for m in msgs_ckpt4[:-2] if m.role == "tool" and "被压缩" in m.content)
+    check(
+        truncated_n == 2
+        and [m.to_dict() for m in msgs_ckpt4[:-2]]
+        == [m.to_dict() for m in msgs_ckpt5[:len(msgs_ckpt4) - 2]],
+        f"★ 固定检查点 compress_before_idx=4 一次性截断早期 2 条且后续追加保持前缀稳定（实际 {truncated_n}）",
+    )
+
+    cb_sliding = ContextBuilder(keep_full_results=3, sliding_compress=True)
+    hist6 = list(hist5) + [
+        Message.assistant("第5轮"),
+        Message.tool_result("t5", "read_file", "HEAD_5_" + ("Y" * 1200)),
+    ]
+    msgs_slide = cb_sliding.build(st_s, system_prompt="SYS", history=hist6,
+                                  include_plan=False, include_reminder=True)
+    slide_trunc = sum(1 for m in msgs_slide[:-1] if m.role == "tool" and "被压缩" in m.content)
+    check(slide_trunc == 3, f"★ 显式开启 sliding_compress=True 时仍兼容按 keep_full_results=3 截断（实际 {slide_trunc}）")
+
+    # ---- 5. 端到端多轮 AgentCore（legacy 与 graph 双引擎）----
+    ws = tempfile.mkdtemp(prefix="loom_kv_")
+    try:
+        for i in range(1, 5):
+            content = f"# MARKER_F{i}\n" + (f"line_{i} = 'payload'\n" * 40)
+            Path(ws, f"f{i}.py").write_text(content, encoding="utf-8")
+
+        reg = build_default_registry()
+        for eng in ("legacy", "graph"):
+            ad = FakeAdapter([
+                ModelReply(content='{"steps":[{"title":"逐个读取文件","check":"observation"},{"title":"复核首个文件","check":"observation"}],"note":""}'),
+                ModelReply(tool_calls=[tc("r1", "read_file", {"path": "f1.py"})]),
+                ModelReply(tool_calls=[tc("r2", "read_file", {"path": "f2.py"})]),
+                ModelReply(tool_calls=[tc("r3", "read_file", {"path": "f3.py"})]),
+                ModelReply(tool_calls=[tc("r4", "read_file", {"path": "f4.py"})]),
+                ModelReply(tool_calls=[tc("r5", "read_file", {"path": "f1.py"})]),
+                ModelReply(content="四个文件与复核读取已完成。"),
+            ])
+            core = AgentCore(
+                ad, reg,
+                config=AgentConfig(
+                    max_turns=12, min_evidence=1,
+                    use_plan_phase=True, use_reflect_phase=False,
+                    compact_max_chars=100_000, orchestrator=eng,
+                ),
+                bus=EventBus(),
+            )
+            st_e2e = await core.run("读取 f1 到 f4 四个文件，然后汇总情况", workspace=ws)
+            check(st_e2e.status == TaskStatus.DONE and len(ad.calls) >= 7,
+                  f"[{eng}] 5 次工具调用任务正常收敛（calls={len(ad.calls)}）")
+
+            act_calls = ad.calls[1:]
+            pair_ok = all(
+                [m.to_dict() for m in prev_c[:-2]]
+                == [m.to_dict() for m in next_c[:len(prev_c) - 2]]
+                for prev_c, next_c in zip(act_calls, act_calls[1:])
+            )
+            check(pair_ok, f"[{eng}] ★ PLAN 后全部 {len(act_calls)} 次调用相邻前缀 100% 字节相等（KV Cache 友好）")
+
+            pos_ok = all(
+                "当前计划" in c[-2].content
+                and "当前进度" in c[-2].content
+                and all("当前计划" not in m.content for m in c[:-2])
+                for c in act_calls
+            )
+            check(pos_ok, f"[{eng}] ★ 每次 ACT 调用都将计划与进度放在尾部且前缀不含计划")
+
+            last_act = act_calls[-1]
+            f1_in_ctx = any(m.role == "tool" and "MARKER_F1" in m.content for m in last_act[:-2])
+            f1_reused = any(m.role == "tool" and "读取复用" in m.content for m in last_act[:-2])
+            f1_idx = [it for it in (st_e2e.read_index or []) if "f1.py" in str(it.get("path"))]
+            check(
+                f1_in_ctx and f1_reused and bool(f1_idx) and f1_idx[0].get("in_context") is True,
+                f"[{eng}] ★ 第 5 次工具调用时首文件原文仍在上下文且读取缓存与 read_index 完全一致",
+            )
+    finally:
+        shutil.rmtree(ws, ignore_errors=True)
+
+
+async def test_async_audit_nonblocking(sb: Sandbox) -> None:
+    """[P1-3.3] _ensure_audit / _verification_view / _evidence_of 异步不阻塞事件循环。"""
+    print("\n[P1-3.3] 审计扫描异步化与事件循环不阻塞")
+    import shutil
+    import threading
+    import time
+    import backend.agent.core as core_mod
+    from backend.agent.subtask import _evidence_of
+
+    ws = tempfile.mkdtemp(prefix="loom_async_audit_")
+    Path(ws, "init.py").write_text("x = 1\n", encoding="utf-8")
+    orig_scan = core_mod.scan_tree
+    scan_threads: list[int] = []
+    scan_calls = 0
+
+    def slow_scan(root: str) -> dict[str, dict[str, Any]]:
+        nonlocal scan_calls
+        scan_calls += 1
+        scan_threads.append(threading.get_ident())
+        time.sleep(0.06)
+        return orig_scan(root)
+
+    try:
+        st = TaskState(goal="修复模块并保留测试", workspace=ws,
+                       constraints={"do_not_modify": ["tests/*"]})
+        st.baseline_files = orig_scan(ws)
+        Path(ws, "added_side.py").write_text("y = 2\n", encoding="utf-8")
+        Path(ws, "tests").mkdir(exist_ok=True)
+        Path(ws, "tests/test_a.py").write_text("assert False\n", encoding="utf-8")
+
+        core = AgentCore(FakeAdapter([]), build_default_registry(), bus=EventBus())
+        main_tid = threading.get_ident()
+        core_mod.scan_tree = slow_scan
+
+        ticks = 0
+        stop_ticks = False
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while not stop_ticks:
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        t_task = asyncio.create_task(ticker())
+        try:
+            audit = await core._ensure_audit(st)
+        finally:
+            stop_ticks = True
+            await t_task
+
+        check(
+            len(scan_threads) == 1 and scan_threads[0] != main_tid,
+            f"★ _ensure_audit 在工作线程执行扫描（main={main_tid}, scan={scan_threads}）",
+        )
+        check(
+            ticks >= 2,
+            f"★ 扫描期间主事件循环保持响应（心跳推进 {ticks} 次）",
+        )
+        changed_paths = {c["path"] for c in (audit.get("changed") or [])}
+        check(
+            "added_side.py" in changed_paths and "tests/test_a.py" in changed_paths
+            and st.audit is audit,
+            "★ 异步审计正确检出新增文件并写回 state.audit",
+        )
+
+        # ---- 命中缓存不重复扫盘 ----
+        prev_calls = scan_calls
+        audit_cached = await core._ensure_audit(st, refresh=False)
+        check(
+            scan_calls == prev_calls and audit_cached is audit,
+            "★ refresh=False 时命中 state.audit 缓存，不重复扫盘",
+        )
+
+        # ---- refresh=True 刷新保留风险解释，且 _verification_view / _evidence_of 正常 ----
+        for r in st.risks:
+            if "test_a.py" in str(r.get("path")):
+                r["status"] = "explained"
+                r["explanation"] = "测试说明"
+        await core._ensure_audit(st, refresh=True)
+        merged = [r for r in st.risks if "test_a.py" in str(r.get("path"))]
+        check(
+            scan_calls == prev_calls + 1
+            and len(scan_threads) == 2 and scan_threads[-1] != main_tid
+            and bool(merged) and merged[0].get("explanation") == "测试说明",
+            "★ refresh=True 在工作线程重扫并保留既有风险状态",
+        )
+
+        ev, risks = await core._verification_view(st)
+        sub_ev = await _evidence_of(core, st)
+        check(
+            isinstance(ev, dict) and "grade" in ev and bool(risks)
+            and isinstance(sub_ev, dict) and sub_ev.get("grade") == ev.get("grade"),
+            "★ _verification_view 与 _evidence_of 异步链路正常工作",
+        )
+    finally:
+        core_mod.scan_tree = orig_scan
+        shutil.rmtree(ws, ignore_errors=True)
+
+
+async def test_arch_boundaries_and_core_slimming(sb: Sandbox) -> None:
+    """[P2-4.1/4.2] 单向依赖 AST 守卫、双引擎 _pre_turn_check 与 AgentCore 瘦身验证。"""
+    print("\n[P2-4.1/4.2] 单向依赖 AST 守卫与 AgentCore 瘦身")
+    import ast
+    from backend.agent import audit_gate, rag_coordinator, read_cache
+    from backend.agent.subtask import SubtaskSpawner
+
+    # ---- 1. P2 §4.1：backend/agent/** 严禁 import server/ ----
+    agent_dir = Path(__file__).resolve().parent / "agent"
+    violations: list[str] = []
+    for py_file in sorted(agent_dir.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    parts = alias.name.split(".")
+                    if "server" in parts:
+                        violations.append(f"{py_file.name}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod_parts = (node.module or "").split(".") if node.module else []
+                if "server" in mod_parts or (
+                    node.level >= 2 and not node.module
+                    and any(a.name == "server" for a in node.names)
+                ):
+                    violations.append(
+                        f"{py_file.name}: from {'.' * node.level}{node.module or ''}"
+                    )
+    check(not violations, f"★ §4.1 backend/agent/ 无反向依赖 server/（违规：{violations}）")
+
+    # ---- 2. P2 §4.2：core.py 行数瘦身与 AgentCore 无重复方法 ----
+    core_path = agent_dir / "core.py"
+    core_lines = len(core_path.read_text(encoding="utf-8").splitlines())
+    core_tree = ast.parse(core_path.read_text(encoding="utf-8"))
+    agent_methods: list[str] = []
+    for node in core_tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "AgentCore":
+            agent_methods = [
+                n.name for n in node.body
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ]
+    dup_methods = sorted({m for m in agent_methods if agent_methods.count(m) > 1})
+    check(not dup_methods, f"★ AgentCore 无重复方法定义（共 {len(agent_methods)} 个，重复={dup_methods}）")
+    check(core_lines < 2550, f"★ §4.2 core.py 已从 3308 行瘦身至 {core_lines} 行（< 2550）")
+
+    # ---- 3. 拆出的三大协作模块可独立导入并执行纯函数 ----
+    st_mod = TaskState(goal="检查模块解耦", workspace=sb.dir)
+    st_mod.rag_hits = [{"path": "docs/a.md", "locator": "docs/a.md:1-3"}]
+    st_mod.final_answer = "参考 docs/a.md:1-3 说明。"
+    used = rag_coordinator.mark_rag_usage(st_mod)
+    ev = audit_gate.grade_now(st_mod, [])
+    blk = audit_gate.audit_block({"baseline_files": 1, "scanned_files": 1, "changed": []})
+    hdr = read_cache.read_cache_header("main.py", "abc123", 10)
+    check(
+        used == ["docs/a.md:1-3"]
+        and isinstance(ev, dict) and "grade" in ev
+        and "文件改动范围审计" in blk
+        and "sha256:abc123" in hdr,
+        "★ audit_gate / read_cache / rag_coordinator 可脱离 AgentCore 独立运行",
+    )
+
+    # ---- 4. 双引擎共用 _pre_turn_check：取消 / 错误熔断 / 有效进展续期 ----
+    core_chk = AgentCore(
+        FakeAdapter([]),
+        build_default_registry(),
+        config=AgentConfig(max_turns=10, budget_extend_turns=5, budget_extend_enabled=True),
+        bus=EventBus(),
+    )
+    core_chk.cancel()
+    st_cancel = TaskState(goal="测试取消", workspace=sb.dir)
+    act_c, note_c = core_chk._pre_turn_check(st_cancel)
+    check(
+        act_c == "stop" and note_c == "cancelled" and st_cancel.end_reason == "cancelled",
+        f"★ _pre_turn_check 优先处理外部取消（{(act_c, note_c)}）",
+    )
+
+    core_err = AgentCore(FakeAdapter([]), build_default_registry(), bus=EventBus())
+    st_err = TaskState(goal="测试熔断", workspace=sb.dir)
+    st_err.budgets.max_errors = 2
+    st_err.consecutive_errors = 2
+    act_e, note_e = core_err._pre_turn_check(st_err)
+    check(
+        act_e == "stop" and note_e == "too_many_errors" and st_err.end_reason == "too_many_errors",
+        f"★ _pre_turn_check 触发连续错误熔断（{(act_e, note_e)}）",
+    )
+
+    core_ext = AgentCore(
+        FakeAdapter([]),
+        build_default_registry(),
+        config=AgentConfig(max_turns=2, budget_extend_turns=6, budget_extend_enabled=True),
+        bus=EventBus(),
+    )
+    st_ext = TaskState(goal="修复 bug", workspace=sb.dir)
+    st_ext.intent = "repair"
+    st_ext.budgets.max_turns = 2
+    st_ext.next_turn()
+    st_ext.next_turn()
+    st_ext.record_tool_call("c1", "read_file", {"path": "main.py"}, ok=True, summary="read")
+    st_ext.record_tool_call("c2", "edit_file", {"path": "main.py"}, ok=True, summary="edited")
+    act_x, note_x = core_ext._pre_turn_check(st_ext)
+    check(
+        act_x == "extended" and st_ext.budget_extended is True
+        and st_ext.budgets.max_turns == 8 and bool(note_x),
+        f"★ _pre_turn_check 有效进展续期一次（{(act_x, st_ext.budgets.max_turns)}）",
+    )
+
+    # ---- 5. SubtaskSpawner.history_sink_factory 注入与子层级继承 ----
+    marker_sinks: list[str] = []
+
+    def _custom_sink_factory(st_arg: Any) -> Any:
+        marker_sinks.append(str(st_arg))
+        return MemoryHistorySink()
+
+    spawner = SubtaskSpawner(
+        store="dummy_store",
+        adapter=FakeAdapter([]),
+        registry=build_default_registry(),
+        config=AgentConfig(),
+        history_sink_factory=_custom_sink_factory,
+    )
+    child = spawner._child_spawner("s_child")
+    created_sink = child.history_sink_factory(child.store) if child.history_sink_factory else None
+    check(
+        child.history_sink_factory is _custom_sink_factory
+        and isinstance(created_sink, MemoryHistorySink)
+        and marker_sinks == ["dummy_store"],
+        "★ SubtaskSpawner.history_sink_factory 正确注入并继承给子任务派生器",
+    )
+
+
+async def test_view_image_and_unified_vision(sb: Sandbox) -> None:
+    """[M-VISION] view_image 只读工具、动态 VisionConfig 工厂与主模型多模态注入。"""
+    print("\n[M-VISION] view_image 与思考/多模态统一通道")
+    import shutil
+    import struct
+    import zlib
+    from backend.agent.state import RiskLevel
+    from backend.models.vision import VisionConfig, resolve_vision_config
+    from backend.tools.computer.locate import make as make_locate
+    from backend.tools.readonly.view_image import MAX_IMAGE_BYTES, make as make_view_image
+    from backend.tools.readonly.vision_query import make as make_vision_look
+
+    def _tiny_png(w: int = 8, h: int = 6) -> bytes:
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            return (
+                struct.pack(">I", len(data))
+                + tag
+                + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            )
+        raw = b"".join(b"\x00" + (b"\x10\x40\xd0" * w) for _ in range(h))
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw))
+            + chunk(b"IEND", b"")
+        )
+
+    ws = tempfile.mkdtemp(prefix="loom_view_img_")
+    outside = tempfile.mkdtemp(prefix="loom_outside_img_")
+    try:
+        png_path = Path(ws, "sub", "chart.png")
+        png_path.parent.mkdir(parents=True, exist_ok=True)
+        png_path.write_bytes(_tiny_png(12, 9))
+        jpg_path = Path(ws, "photo.jpg")
+        jpg_path.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9")
+        Path(ws, "notes.txt").write_text("hello", encoding="utf-8")
+        Path(ws, "empty.png").write_bytes(b"")
+        Path(outside, "secret.png").write_bytes(_tiny_png(4, 4))
+
+        tool = make_view_image()
+        ctx = ToolContext(workspace=ws, task_id="t_img")
+        check(tool.risk == RiskLevel.READ, "★ view_image 为只读工具（RiskLevel.READ）")
+
+        reg_full = build_default_registry()
+        ro = reg_full.readonly_view()
+        check(
+            "view_image" in reg_full.names and "view_image" in ro.names,
+            "★ view_image 注册在默认注册表与 readonly_view 中",
+        )
+
+        # 1. 读取工作区内 PNG（含 IHDR 尺寸探针与 images 引用）
+        r_png = await tool.run({"path": "sub/chart.png", "label": "折线图"}, ctx)
+        check(
+            r_png.ok
+            and r_png.data.get("mime") == "image/png"
+            and r_png.data.get("width") == 12
+            and r_png.data.get("height") == 9
+            and len(r_png.images) == 1
+            and r_png.images[0]["path"] == os.path.realpath(str(png_path))
+            and "折线图（12×9）" == r_png.images[0]["label"],
+            f"★ view_image 正确读取 PNG 尺寸并回传 ImageRef 字典（{r_png.data}）",
+        )
+
+        # 2. 读取 JPG
+        r_jpg = await tool.run({"path": "photo.jpg"}, ctx)
+        check(
+            r_jpg.ok and r_jpg.data.get("mime") == "image/jpeg" and len(r_jpg.images) == 1,
+            "★ view_image 支持 JPG/JPEG 文件",
+        )
+
+        # 3. 路径越界拦截
+        r_esc = await tool.run({"path": "../secret.png"}, ctx)
+        r_abs_esc = await tool.run({"path": str(Path(outside, "secret.png"))}, ctx)
+        check(
+            not r_esc.ok and r_esc.error["kind"] == "permission_denied"
+            and not r_abs_esc.ok and r_abs_esc.error["kind"] == "permission_denied",
+            "★ view_image 拒绝工作区外相对/绝对路径",
+        )
+
+        # 4. 缺失文件 / 非图片格式 / 空文件 / 超限体积
+        r_missing = await tool.run({"path": "nope.png"}, ctx)
+        r_txt = await tool.run({"path": "notes.txt"}, ctx)
+        r_empty = await tool.run({"path": "empty.png"}, ctx)
+        big_path = Path(ws, "huge.png")
+        with open(big_path, "wb") as fh:
+            fh.seek(MAX_IMAGE_BYTES + 16)
+            fh.write(b"\x00")
+        r_big = await tool.run({"path": "huge.png"}, ctx)
+        check(
+            r_missing.error["kind"] == "not_found"
+            and r_txt.error["kind"] == "invalid_arguments"
+            and r_empty.error["kind"] == "invalid_arguments"
+            and r_big.error["kind"] == "too_large",
+            "★ view_image 正确分类缺失、格式错误、空文件与超大文件",
+        )
+
+        # 5. 动态 VisionConfigSource 回调与多名称 without()
+        current_v = {"model": "m1", "key": "k1"}
+        v_factory = lambda: VisionConfig(
+            model=current_v["model"], base_url="http://127.0.0.1:3425/v1", api_key=current_v["key"]
+        )
+        t_look = make_vision_look(v_factory)
+        t_loc = make_locate(v_factory)
+        check(t_look is not None and t_loc is not None, "★ 动态回调工厂可直接注册 vision_look / desktop_locate")
+        current_v["model"] = "m2"
+        check(
+            t_look._resolve_config().model == "m2"
+            and t_loc._resolve_config().model == "m2"
+            and resolve_vision_config(v_factory).model == "m2",
+            "★ 动态 VisionConfig 无需重建工具即可跟随当前模型切换",
+        )
+        reg_with_v = build_default_registry(vision=v_factory)
+        reg_trimmed = reg_with_v.without("vision_look", "view_image")
+        check(
+            "vision_look" in reg_with_v.names
+            and "vision_look" not in reg_trimmed.names
+            and "view_image" not in reg_trimmed.names
+            and "desktop_locate" in reg_trimmed.names,
+            "★ ToolRegistry.without 支持一次剔除多个工具并保留分组",
+        )
+
+        # 6. AgentCore 在 main_vision=True 时把 view_image 图片注入下一轮消息上下文
+        ad = FakeAdapter([
+            ModelReply(tool_calls=[tc("vi1", "view_image", {"path": "sub/chart.png", "label": "架构图"})]),
+            ModelReply(content="已完成图片查看。"),
+        ])
+        core = AgentCore(
+            ad, reg_full,
+            config=AgentConfig(
+                max_turns=6, min_evidence=1,
+                use_plan_phase=False, use_reflect_phase=False,
+                main_vision=True,
+            ),
+            bus=EventBus(),
+        )
+        st_img = await core.run("查看 sub/chart.png 内容", workspace=ws)
+        second_msgs = ad.calls[1] if len(ad.calls) > 1 else []
+        img_users = [m for m in second_msgs if m.role == "user" and m.images]
+        check(
+            st_img.status == TaskStatus.DONE
+            and "view_image" in core._system_prompt
+            and len(img_users) == 1
+            and img_users[0].images[0].path == os.path.realpath(str(png_path)),
+            "★ main_vision=True 时 AgentCore 将 view_image 输出作为 ImageRef 注入主对话",
+        )
+    finally:
+        shutil.rmtree(ws, ignore_errors=True)
+        shutil.rmtree(outside, ignore_errors=True)
 
 
 if __name__ == "__main__":

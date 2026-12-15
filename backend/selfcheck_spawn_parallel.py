@@ -138,6 +138,32 @@ async def test_zero_available():
     check("E3 spawn 未被调用", fake_spawn_called() is False)
 
 
+async def test_passthrough():
+    print("\n== F. 透传 session_mode 与 registry ==")
+    sp = make_spawner()
+    captured = []
+
+    async def fake_spawn(*, goal, session_mode="", registry=None, **kw):
+        captured.append((goal, session_mode, registry))
+        return SubtaskResult(task_id=f"c_{goal}", status="done")
+
+    sp.spawn = fake_spawn
+    sentinel_reg = object()
+    r = await sp.spawn_parallel(
+        goals=["g1", "g2"],
+        parent_task_id="p",
+        workspace=".",
+        session_mode="workspace-write",
+        registry=sentinel_reg,
+    )
+    check("F1 ok=True", r.ok is True)
+    check(
+        "F2 所有子任务收到透传的 session_mode 与 registry",
+        len(captured) == 2 and all(m == "workspace-write" and reg is sentinel_reg for _, m, reg in captured),
+        f"got {captured}",
+    )
+
+
 _called = False
 async def fake_spawn(*, goal, **kw):
     global _called
@@ -158,6 +184,7 @@ async def main():
     await test_all_done()
     await test_max_children()
     await test_zero_available()
+    await test_passthrough()
 
     print("\n" + "=" * 70)
     print(f"结果：{PASS}/{PASS + FAIL} 通过")

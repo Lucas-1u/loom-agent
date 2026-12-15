@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SessionMode } from "../types/events";
+import type { LlmSettings } from "../services/api";
 
 /**
  * 权限模式选项（步骤 7）
@@ -49,6 +50,10 @@ export function TaskComposer({
   webSearch,
   onWebSearchChange,
   webSearchReady = true,
+  taskModel = "",
+  onTaskModelChange,
+  llm = null,
+  onOpenSettings,
 }: {
   onSubmit: (goal: string) => void;
   onStop: () => void;
@@ -62,6 +67,13 @@ export function TaskComposer({
   onWebSearchChange: (enabled: boolean) => void;
   /** 后端是否具备搜索能力（false = 没配密钥，开关禁用） */
   webSearchReady?: boolean;
+  /** 下一条任务用哪个模型；空串 = 用后端当前配置的默认模型 */
+  taskModel?: string;
+  onTaskModelChange?: (m: string) => void;
+  /** 运行时模型配置（候选模型列表来自它）；null = 未启用/未拉到 */
+  llm?: LlmSettings | null;
+  /** 打开「模型配置」面板（还没填 key 时的快捷入口） */
+  onOpenSettings?: () => void;
 }) {
   const [text, setText] = useState("");
   const ref = useRef<HTMLTextAreaElement>(null);
@@ -221,6 +233,21 @@ export function TaskComposer({
                 </button>
               )}
 
+              {/*
+                模型选择（2026-12-13）：输入框右下角。
+                ★ 语义与左侧的「权限模式 / 联网搜索」一致 —— 改的是**下一条**任务。
+                  正在跑的任务不会换脑子（它启动时已经拿了自己的 adapter）。
+                ★ 这里是唯一"能真的切模型"的地方：选中的值会随 createTask 发给后端，
+                  后端按它建 adapter（scheduler._adapter_for）。
+              */}
+              <ModelPicker
+                value={taskModel}
+                llm={llm}
+                disabled={disabled}
+                onOpenSettings={onOpenSettings}
+                onChange={onTaskModelChange}
+              />
+
               <button
                 type="button"
                 onClick={submit}
@@ -242,6 +269,74 @@ export function TaskComposer({
           审批已移除：模型会直接执行已注册的工具 · 边界由会话模式与沙箱决定，前端无法绕过
         </p>
       </div>
+    </div>
+  );
+}
+
+/**
+ * 模型选择器（输入框右下角，2026-12-13）
+ *
+ * ★ 只列**后端当前供应商**的候选模型 —— 不做跨供应商切换。
+ *   理由：跨供应商意味着同时换 base_url 和 key，那属于"配置"，不该藏在
+ *   一个下拉里顺手点掉（右上角齿轮才是干这个的地方）。这里只解决
+ *   "同一个网关下有 magpie 的 8 个模型，我想换一个跑"这种高频需求。
+ *
+ * ★ 空值 = 「默认（跟随配置）」：用户没选过时，模型由后端 .env / 面板决定。
+ *   不预填具体模型名，否则改了面板配置后这里会显示一个过期的名字。
+ */
+function ModelPicker({
+  value,
+  llm,
+  disabled,
+  onChange,
+  onOpenSettings,
+}: {
+  value: string;
+  llm: LlmSettings | null;
+  disabled?: boolean;
+  onChange?: (m: string) => void;
+  onOpenSettings?: () => void;
+}) {
+  if (!llm || !onChange) {
+    // 后端没启用运行时配置（501）或还没拉到：不显示一个假的开关
+    return null;
+  }
+
+  const options = Array.from(new Set([llm.model, ...(llm.preset_models ?? [])])).filter(Boolean);
+  // 用户选的模型可能因为改了配置而失效 —— 这时显示"默认"，别显示幽灵值
+  const current = value && options.includes(value) ? value : "";
+
+  return (
+    <div className="flex items-center gap-1">
+      <select
+        value={current}
+        onChange={(e) => onChange(e.target.value)}
+        disabled={disabled}
+        title={
+          current
+            ? `下一个任务使用 ${current}\n（正在跑的任务不受影响）`
+            : `下一个任务使用配置里的默认模型：${llm.model}`
+        }
+        className="max-w-[220px] cursor-pointer truncate rounded-md border border-ink-700 bg-ink-800 px-1.5 py-1 text-[11px] text-slate-300 outline-none transition-colors hover:border-ink-600 focus:border-tone-cyan/50 disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        <option value="">默认（{llm.model}）</option>
+        {options.map((m) => (
+          <option key={m} value={m}>
+            {m}
+          </option>
+        ))}
+      </select>
+      {!llm.api_key_set &&
+        !llm.presets.find((p) => p.id === llm.provider)?.key_optional && (
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            title="还没有填写 API Key，点此配置"
+            className="rounded border border-tone-amber/40 bg-tone-amber/10 px-1.5 py-1 text-[10px] text-tone-amber transition-colors hover:bg-tone-amber/20"
+          >
+            填 Key
+          </button>
+        )}
     </div>
   );
 }

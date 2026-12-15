@@ -17,7 +17,7 @@
   一律 `detail.slice()` 会拿到 "[object Object]"。这里统一提取出可读文案。
  */
 
-import { ENDPOINTS, url } from "./config";
+import { ENDPOINTS, authHeaders, url } from "./config";
 import type { EventEnvelope, SessionMode, TaskStatus, UserInputAnswer } from "../types/events";
 import type { Message, Session, Task } from "../features/session/types";
 
@@ -62,7 +62,7 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const CREATE_TASK_TIMEOUT_MS = 60_000;
 
 interface RequestOpts {
-  method?: "GET" | "POST" | "PATCH";
+  method?: "GET" | "POST" | "PATCH" | "PUT";
   body?: unknown;
   headers?: Record<string, string>;
   timeoutMs?: number;
@@ -79,6 +79,7 @@ async function request<T>(path: string, opts: RequestOpts = {}): Promise<T> {
     res = await fetch(url(path), {
       method,
       headers: {
+        ...authHeaders(),
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
         ...headers,
       },
@@ -152,6 +153,7 @@ export interface HealthInfo {
   phase: string;
   provider: string;
   model: string;
+  main_vision?: boolean;
   scheduler: {
     max_global: number;
     running: number;
@@ -328,6 +330,11 @@ export async function createTask(
      * 不传/false = 模型看不到也调不到（服务端真强制，不是提示词层面）。
      */
     web_search?: boolean;
+    /**
+     * 本任务用哪个模型（2026-12-13）。不传 = 用后端当前配置的默认模型。
+     * 传了会顶到该供应商候选列表第一位，失败时仍可轮换。
+     */
+    model?: string;
   },
   idemKey: string,
 ): Promise<TaskSnapshot> {
@@ -500,4 +507,82 @@ export async function answerUserInput(
     }
     throw exc;
   }
+}
+
+// --------------------------------------------------------------------------- //
+// 模型配置（2026-12-13）
+//
+// ★ 为什么走服务端：API Key 只有后端拿着才有用。前端永远看不到明文，
+//   只能看到 `api_key_set: boolean` —— 这既够判断"要不要提醒用户去填"，
+//   也不会让密钥出现在浏览器内存 / 开发者工具 / 日志里。
+// --------------------------------------------------------------------------- //
+
+/** 一家供应商的预设（后端 `MODEL_PRESETS` 的镜像）。 */
+export interface LlmPreset {
+  id: string;
+  label: string;
+  base_url: string;
+  model: string;
+  models: string[];
+  /** 这个 key 在 .env 里叫什么（提示用户"也可以填进 .env"） */
+  key_env: string;
+  /** true = 本地网关，不填 key 也能用（magpie 就是这种） */
+  key_optional: boolean;
+  local: boolean;
+  main_vision?: boolean;
+  tip: string;
+}
+
+/** `GET /api/settings/llm` 的返回。 */
+export interface LlmSettings {
+  provider: string;
+  base_url: string;
+  model: string;
+  /** 有没有 key —— **只有布尔值，永远不回显明文** */
+  api_key_set: boolean;
+  /** 当前供应商的候选模型（第一个是默认） */
+  preset_models: string[];
+  /** 主模型是否直接接收多模态图片（思考 + 视觉统一） */
+  main_vision: boolean;
+  /** 是否被界面改过（false = 还是 .env 里的原值） */
+  overridden: boolean;
+  /** 「恢复默认」会回到哪 —— 不显示出来用户不敢点 */
+  default: {
+    provider: string;
+    base_url: string;
+    model: string;
+    api_key_set: boolean;
+    preset_models: string[];
+    main_vision: boolean;
+  };
+  presets: LlmPreset[];
+}
+
+/** 改配置的入参。字段不传 = 不改。 */
+export interface LlmSettingsPatch {
+  provider?: string;
+  base_url?: string;
+  api_key?: string;
+  model?: string;
+  /** 显式清空 key（普通输入框留空表示"不改"） */
+  clear_api_key?: boolean;
+  main_vision?: boolean;
+}
+
+/** 保存失败时后端会指名字段，前端据此把错误标在对应输入框上。 */
+export interface LlmFieldError {
+  field: string;
+  note: string;
+}
+
+export async function getLlmSettings(): Promise<LlmSettings> {
+  return request<LlmSettings>(ENDPOINTS.llmSettings);
+}
+
+export async function updateLlmSettings(patch: LlmSettingsPatch): Promise<LlmSettings> {
+  return request<LlmSettings>(ENDPOINTS.llmSettings, { method: "PUT", body: patch });
+}
+
+export async function resetLlmSettings(): Promise<LlmSettings> {
+  return request<LlmSettings>(ENDPOINTS.llmSettingsReset, { method: "POST" });
 }

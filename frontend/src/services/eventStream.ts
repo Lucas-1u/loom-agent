@@ -29,7 +29,7 @@
  * 去重逻辑在 store 层，这里只做透传。
  */
 
-import { ENDPOINTS, url } from "./config";
+import { ENDPOINTS, authHeaders, url } from "./config";
 import { EVENT_TYPES } from "../types/events";
 import type { EventEnvelope } from "../types/events";
 import { splitSseFrames } from "./sse";
@@ -196,7 +196,10 @@ export function openEventStream(opts: OpenOptions): () => void {
     try {
       resp = await fetch(url(path), {
         method: "GET",
-        headers: { Accept: "text/event-stream" },
+        headers: {
+          Accept: "text/event-stream",
+          ...authHeaders(),
+        },
         cache: "no-store",
         signal: ctl.signal,
       });

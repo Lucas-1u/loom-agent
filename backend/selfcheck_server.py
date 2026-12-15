@@ -1190,6 +1190,274 @@ def test_events_http(db: TmpDB) -> None:
         shutil.rmtree(ws, ignore_errors=True)
 
 
+def test_http_security_boundary(db: TmpDB) -> None:
+    """[SEC] P2 §4.3：CORS 正则全匹配锚定 + 本机 Bearer Token 鉴权中间件。"""
+    import os
+    import re
+    from fastapi.testclient import TestClient
+    from backend.config import ServerConfig
+    from backend.server.app import LOCAL_ORIGIN_REGEX
+
+    print("\n[SEC] P2 §4.3 HTTP 安全边界（CORS 锚定 + 本机 Bearer Token）")
+
+    # ---- 1. CORS 正则全匹配校验（模拟 CORSMiddleware 的 fullmatch 语义）----
+    origin_pat = re.compile(LOCAL_ORIGIN_REGEX)
+    allowed_origins = [
+        "http://localhost:5173",
+        "http://127.0.0.1:8765",
+        "https://localhost:3000",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+        "tauri://localhost",
+    ]
+    blocked_origins = [
+        "https://evil.com",
+        "http://localhost.evil.com",
+        "http://127.0.0.1.attacker.com",
+        "https://evil.com/http://localhost",
+        "http://tauri.localhost.evil",
+        "tauri://localhost.evil",
+    ]
+    check(
+        all(origin_pat.fullmatch(o) is not None for o in allowed_origins),
+        f"★ LOCAL_ORIGIN_REGEX 放行全部合法本机/Tauri Origin（{len(allowed_origins)} 项）",
+    )
+    bad_hits = [o for o in blocked_origins if origin_pat.fullmatch(o) is not None]
+    check(
+        not bad_hits,
+        f"★ LOCAL_ORIGIN_REGEX 严格拒绝伪造前缀/域名绕过（误放行：{bad_hits}）",
+    )
+
+    # ---- 2. 无令牌兼容模式 + CORS 响应头实战校验 ----
+    store = db.store()
+    store.init_sync()
+    hub_open = EventHub()
+    sch_open = TaskScheduler(
+        store=store, hub=hub_open, adapter=FakeAdapter([]),
+        registry=build_default_registry(),
+        config=AgentConfig(max_turns=2, min_evidence=0),
+    )
+    app_open = create_app(store=store, hub=hub_open, scheduler=sch_open, api_token="")
+    with TestClient(app_open) as client_open:
+        r_cors_ok = client_open.get("/api/health", headers={"Origin": "http://localhost:5173"})
+        r_cors_bad = client_open.get("/api/health", headers={"Origin": "http://localhost.evil.com"})
+        r_sess_open = client_open.get("/api/sessions")
+        check(
+            r_cors_ok.status_code == 200
+            and r_cors_ok.headers.get("access-control-allow-origin") == "http://localhost:5173",
+            "★ 无令牌模式合法 Origin 正常 200 并返回 CORS 允许头",
+        )
+        check(
+            "access-control-allow-origin" not in r_cors_bad.headers,
+            "★ 伪造前缀 Origin（http://localhost.evil.com）不返回 CORS 允许头",
+        )
+        check(r_sess_open.status_code == 200, "★ 无令牌模式保留本地开发零门槛（/api/sessions 200）")
+
+    # ---- 3. 开启本机 Bearer Token 保护 ----
+    secret_tok = "sec_tok_test_43"
+    hub_sec = EventHub()
+    sch_sec = TaskScheduler(
+        store=store, hub=hub_sec, adapter=FakeAdapter([]),
+        registry=build_default_registry(),
+        config=AgentConfig(max_turns=2, min_evidence=0),
+    )
+    app_sec = create_app(store=store, hub=hub_sec, scheduler=sch_sec, api_token=secret_tok)
+    with TestClient(app_sec) as client_sec:
+        no_tok_codes = [
+            client_sec.get("/api/health").status_code,
+            client_sec.get("/api/sessions").status_code,
+            client_sec.put("/api/settings/llm", json={"provider": "bailian"}).status_code,
+            client_sec.get("/api/stream").status_code,
+        ]
+        check(
+            all(c == 401 for c in no_tok_codes),
+            f"★ 开启令牌后未授权请求全部被拒（401：{no_tok_codes}）",
+        )
+
+        r_wrong = client_sec.get("/api/sessions", headers={"Authorization": "Bearer wrong_tok"})
+        check(r_wrong.status_code == 401, f"★ 错误 Bearer Token 返回 401（{r_wrong.status_code}）")
+
+        r_401_cors = client_sec.get("/api/health", headers={"Origin": "http://tauri.localhost"})
+        check(
+            r_401_cors.status_code == 401
+            and r_401_cors.headers.get("access-control-allow-origin") == "http://tauri.localhost",
+            "★ 401 响应对合法本机 Origin 依然带 CORS 头（CORSMiddleware 处于最外层）",
+        )
+
+        r_pre = client_sec.options(
+            "/api/sessions",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "authorization",
+            },
+        )
+        check(
+            r_pre.status_code == 200
+            and r_pre.headers.get("access-control-allow-origin") == "http://localhost:5173",
+            f"★ OPTIONS 预检请求无需令牌直接放行（{r_pre.status_code}）",
+        )
+
+        auth_hdr = {"Authorization": f"Bearer {secret_tok}"}
+        r_ok_h = client_sec.get("/api/health", headers=auth_hdr)
+        r_ok_s = client_sec.get("/api/sessions", headers=auth_hdr)
+        check(
+            r_ok_h.status_code == 200 and r_ok_s.status_code == 200,
+            f"★ 携带正确 Bearer Token 请求恢复 200（{r_ok_h.status_code}/{r_ok_s.status_code}）",
+        )
+
+    # ---- 4. ServerConfig 读取 LOOM_API_TOKEN ----
+    prev_env = os.environ.get("LOOM_API_TOKEN")
+    try:
+        os.environ["LOOM_API_TOKEN"] = "env_tok_check"
+        cfg_srv = ServerConfig.from_env()
+        check(cfg_srv.api_token == "env_tok_check", "★ ServerConfig.from_env 正确读取 LOOM_API_TOKEN")
+    finally:
+        if prev_env is None:
+            os.environ.pop("LOOM_API_TOKEN", None)
+        else:
+            os.environ["LOOM_API_TOKEN"] = prev_env
+
+
+def test_unified_vision_settings_and_scheduler(db: TmpDB) -> None:
+    """[M-VISION] 思考+多模态统一配置接口（main_vision）、动态视觉工厂与调度器工具过滤。"""
+    print("\n[M-VISION] 思考与多模态统一配置 & 调度器按任务过滤工具")
+    from fastapi.testclient import TestClient
+    from backend.agent.core import AgentConfig
+    from backend.config import LOOM_PHASE, LOOM_VERSION, ModelConfig
+    from backend.models.vision import VisionConfig
+    from backend.server.hub import EventHub
+    from backend.server.llm_settings import LlmSettingsManager
+    from backend.server.store import TaskStore
+    from backend.tools.registry import build_default_registry
+
+    base = ModelConfig(
+        provider="magpie",
+        model="auto/deepseek-v4.1-flash",
+        models=["auto/deepseek-v4.1-flash", "auto/hy4flash-free"],
+        base_url="http://127.0.0.1:3425/v1",
+        api_key="loom-local",
+    )
+    mgr = LlmSettingsManager(base, main_vision=True)
+    pub0 = mgr.public()
+    check(
+        pub0["main_vision"] is True
+        and pub0["default"]["main_vision"] is True
+        and mgr.describe()["main_vision"] is True,
+        "★ LlmSettingsManager 初始化 main_vision=True 并正确暴露给 public/describe",
+    )
+
+    # 1. 未设显式 override 时，get_vision_config 动态复用当前主模型
+    v0 = mgr.get_vision_config()
+    check(
+        v0.usable and v0.model == "auto/deepseek-v4.1-flash" and v0.base_url == "http://127.0.0.1:3425/v1",
+        f"★ get_vision_config 默认复用主模型：{v0.model}",
+    )
+
+    # 2. HTTP PUT /api/settings/llm 切到纯文本模型并关闭 main_vision，再 reset 恢复
+    store = TaskStore(db.path)
+    asyncio.run(store.init())
+    hub = EventHub()
+    reg_all = build_default_registry(vision=lambda: mgr.get_vision_config())
+    sched = TaskScheduler(
+        store=store, hub=hub, adapter=mgr.get_adapter(),
+        registry=reg_all, config=AgentConfig(main_vision=True),
+        readonly_registry=reg_all.readonly_view(),
+        no_desktop_registry=reg_all.filter(names=[n for n in reg_all.names if "desktop" not in n]),
+        llm_settings=mgr, has_explicit_vision=False,
+    )
+    app = create_app(store=store, hub=hub, scheduler=sched, llm_settings=mgr)
+
+    with TestClient(app) as client:
+        r_get = client.get("/api/settings/llm")
+        check(r_get.status_code == 200 and r_get.json()["main_vision"] is True,
+              "★ GET /api/settings/llm 返回 main_vision=True")
+
+        r_h0 = client.get("/api/health").json()
+        check(
+            r_h0["version"] == LOOM_VERSION
+            and r_h0["phase"] == LOOM_PHASE
+            and r_h0["phase"] != "M3"
+            and r_h0["main_vision"] is True,
+            f"★ GET /api/health 返回 LOOM_VERSION={LOOM_VERSION}, LOOM_PHASE={LOOM_PHASE}, main_vision=True",
+        )
+
+        # 统一模式（main_vision=True，无独立 VLM）：保留 view_image 与 desktop_locate，剔除冗余 vision_look
+        sched._mode_of["t_uni_desk"] = "desktop"
+        r_uni_desk = sched._registry_for("t_uni_desk")
+        sched._mode_of["t_uni_ws"] = "workspace-write"
+        r_uni_ws = sched._registry_for("t_uni_ws")
+        check(
+            "view_image" in r_uni_desk.names
+            and "desktop_locate" in r_uni_desk.names
+            and "vision_look" not in r_uni_desk.names
+            and "view_image" in r_uni_ws.names
+            and "desktop_locate" not in r_uni_ws.names
+            and "vision_look" not in r_uni_ws.names,
+            "★ main_vision=True 统一模式：保留 view_image / desktop_locate，剔除冗余 vision_look",
+        )
+
+        # 切换到 xfyun（预设 main_vision=False）
+        r_put = client.put("/api/settings/llm", json={"provider": "xfyun", "api_key": "xf-test"})
+        r_h1 = client.get("/api/health").json()
+        check(
+            r_put.status_code == 200
+            and r_put.json()["provider"] == "xfyun"
+            and r_put.json()["main_vision"] is False
+            and r_h1["main_vision"] is False
+            and not mgr.get_vision_config().usable,
+            "★ 切到纯文本预设 xfyun 后自动关闭 main_vision（/api/health 同步）并清空视觉配置",
+        )
+
+        # 纯文本模式下，view_image / vision_look / desktop_locate 全部从任务注册表隐藏
+        r_txt_desk = sched._registry_for("t_uni_desk")
+        check(
+            "view_image" not in r_txt_desk.names
+            and "vision_look" not in r_txt_desk.names
+            and "desktop_locate" not in r_txt_desk.names
+            and "capture_screen" in r_txt_desk.names,
+            "★ main_vision=False 且无独立 VLM 时隐藏 view_image / vision_look / desktop_locate",
+        )
+
+        # 手动显式开启 main_vision=True（例如自定义/反代模型）
+        r_on = client.put("/api/settings/llm", json={"main_vision": True})
+        check(
+            r_on.status_code == 200 and r_on.json()["main_vision"] is True and mgr.get_vision_config().usable,
+            "★ PUT /api/settings/llm 支持显式开关 main_vision",
+        )
+
+        # reset 回到启动默认值
+        r_rst = client.post("/api/settings/llm/reset")
+        check(
+            r_rst.status_code == 200
+            and r_rst.json()["provider"] == "magpie"
+            and r_rst.json()["main_vision"] is True,
+            "★ POST /api/settings/llm/reset 恢复启动时 main_vision 默认值",
+        )
+
+    # 3. 显式独立 LOOM_VISION_MODEL 覆盖优先于主模型，且调度器保留 vision_look
+    explicit = VisionConfig(
+        model="qwen3.8-27b",
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        api_key="sk-bailian",
+    )
+    v_over = mgr.get_vision_config(explicit_override=explicit)
+    sched_explicit = TaskScheduler(
+        store=store, hub=hub, adapter=mgr.get_adapter(),
+        registry=reg_all, config=AgentConfig(main_vision=False),
+        llm_settings=mgr, has_explicit_vision=True,
+    )
+    sched_explicit._mode_of["t_exp"] = "desktop"
+    r_exp = sched_explicit._registry_for("t_exp", main_vision=False)
+    check(
+        v_over.model == "qwen3.8-27b"
+        and "vision_look" in r_exp.names
+        and "desktop_locate" in r_exp.names
+        and "view_image" not in r_exp.names,
+        "★ 显式独立视觉覆盖优先返回独立 VLM，并在 main_vision=False 时保留 vision_look",
+    )
+
+
 def main() -> int:
     global VERBOSE
     VERBOSE = "-v" in sys.argv or "--verbose" in sys.argv
@@ -1208,6 +1476,8 @@ def main() -> int:
         test_http_and_sse(db)
         test_session_isolation(db)
         test_events_http(db)
+        test_http_security_boundary(db)
+        test_unified_vision_settings_and_scheduler(db)
     finally:
         db.cleanup()
 
@@ -2314,6 +2584,91 @@ async def test_projections(db: TmpDB) -> None:
         if p:
             blob = json.dumps(p, ensure_ascii=False, default=str)
             check(True, f"投影行 {p['task_id']} 可 JSON 化（{len(blob)} 字节）")
+
+    # ---- ⑩ 增量投影对账（P1 §3.3）----
+    rebuilt_at_p1 = (await store.get_projection("p1") or {}).get("rebuilt_at")
+    rec_steady = await store.reconcile_projections()
+    check(
+        rec_steady["full"] is False
+        and rec_steady["checked"] == 3
+        and rec_steady["rebuilt"] == 0
+        and rec_steady["skipped"] == 3,
+        f"★ 稳态增量对账：全部 3 个终态一致任务均被跳过（{rec_steady}）",
+    )
+    check(
+        (await store.get_projection("p1") or {}).get("rebuilt_at") == rebuilt_at_p1,
+        "★ 跳过任务 p1 的 rebuilt_at 未被改写（确实未重放）",
+    )
+
+    # 10a) 缺失投影行：新建终态任务 p_miss，只写事件不建投影
+    await store.create_task(mk_task("p_miss", "s_p"))
+    await store.append_events([
+        {"task_id": "p_miss", "id": 100, "seq": 1, "ts": now + 20, "turn": 0,
+         "type": "task.start", "data": {"goal": "missing proj"}},
+        {"task_id": "p_miss", "id": 101, "seq": 2, "ts": now + 21, "turn": 1,
+         "type": "task.end", "data": {"status": "done", "reason": "ok", "answer": "a"}},
+    ])
+    rec_miss = await store.reconcile_projections()
+    proj_miss = await store.get_projection("p_miss")
+    check(
+        rec_miss["rebuilt"] == 1 and rec_miss["skipped"] == 3
+        and proj_miss is not None and proj_miss["status"] == "done"
+        and (await store.get_projection("p1") or {}).get("rebuilt_at") == rebuilt_at_p1,
+        f"★ 缺失投影行仅重建 p_miss（{rec_miss}）",
+    )
+
+    # 10b) 事件数滞后：向 p_miss 追加 1 条事件而不手动刷新投影
+    await store.append_events([
+        {"task_id": "p_miss", "id": 102, "seq": 3, "ts": now + 22, "turn": 1,
+         "type": "tool.call", "data": {"call_id": "cx", "tool": "read_file"}},
+    ])
+    rec_cnt = await store.reconcile_projections()
+    proj_miss2 = await store.get_projection("p_miss")
+    check(
+        rec_cnt["rebuilt"] == 1 and rec_cnt["skipped"] == 3
+        and proj_miss2 is not None and proj_miss2["event_count"] == 3
+        and proj_miss2["tool_call_count"] == 1,
+        f"★ 事件计数不一致仅重建 p_miss（event_count={proj_miss2['event_count'] if proj_miss2 else None}）",
+    )
+
+    # 10c) 末事件时间戳变化：保持条数不变，仅更新末事件 ts
+    with store._tx() as conn:
+        conn.execute(
+            "UPDATE task_events SET ts = ? WHERE task_id = ? AND seq = ?",
+            (now + 99.0, "p_miss", 3),
+        )
+    rec_ts = await store.reconcile_projections()
+    proj_miss3 = await store.get_projection("p_miss")
+    check(
+        rec_ts["rebuilt"] == 1 and rec_ts["skipped"] == 3
+        and proj_miss3 is not None and abs(proj_miss3["last_ts"] - (now + 99.0)) < 1e-6,
+        f"★ 末事件时间戳变化仅重建 p_miss（last_ts={proj_miss3['last_ts'] if proj_miss3 else None}）",
+    )
+
+    # 10d) 非终态任务即使计数一致也强制对账重建
+    await store.create_task(mk_task("p_run", "s_p"))
+    await store.append_events([
+        {"task_id": "p_run", "id": 103, "seq": 1, "ts": now + 30, "turn": 0,
+         "type": "task.start", "data": {"goal": "running task"}},
+    ])
+    await store.rebuild_projection("p_run")
+    proj_run_before = (await store.get_projection("p_run") or {}).get("rebuilt_at")
+    rec_run = await store.reconcile_projections()
+    proj_run_after = (await store.get_projection("p_run") or {}).get("rebuilt_at")
+    check(
+        rec_run["rebuilt"] == 1 and rec_run["skipped"] == 4
+        and proj_run_after != proj_run_before,
+        f"★ 非终态任务按需重建且跳过 4 个一致终态任务（{rec_run}）",
+    )
+
+    # 10e) Schema 升级兜底：触发全量重建并自动复位标志
+    store._projection_schema_upgraded = True
+    rec_full = await store.reconcile_projections()
+    check(
+        rec_full["full"] is True and rec_full["rebuilt"] == 5 and rec_full["skipped"] == 0
+        and store._projection_schema_upgraded is False,
+        f"★ Schema 升级标志触发全量重建并复位（{rec_full}）",
+    )
 
     await store.close()
     isolated.cleanup()

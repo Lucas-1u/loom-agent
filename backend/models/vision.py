@@ -32,7 +32,7 @@ import base64
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 log = logging.getLogger("loom.vision")
 
@@ -65,15 +65,52 @@ class VisionConfig:
         os_mod = _os or _os_mod
         return cls(
             model=os_mod.environ.get("LOOM_VISION_MODEL", "").strip(),
-            base_url=os_mod.environ.get("LOOM_VISION_BASE_URL",
-                                        "https://dashscope.aliyuncs.com/compatible-mode/v1"),
-            api_key=os_mod.environ.get("BAILIAN_API_KEY", "").strip(),
+            base_url=os_mod.environ.get(
+                "LOOM_VISION_BASE_URL",
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            ).strip(),
+            api_key=(
+                os_mod.environ.get("LOOM_VISION_API_KEY", "").strip()
+                or os_mod.environ.get("BAILIAN_API_KEY", "").strip()
+            ),
+        )
+
+    @classmethod
+    def from_model_config(cls, cfg: Any) -> "VisionConfig":
+        """从主模型配置（ModelConfig 或 RuntimeModelConfig）构造视觉配置。"""
+        if cfg is None:
+            return cls()
+        timeout_raw = getattr(cfg, "timeout_s", 60.0) or 60.0
+        try:
+            timeout_s = max(60.0, float(timeout_raw))
+        except (TypeError, ValueError):
+            timeout_s = 60.0
+        api_key = str(getattr(cfg, "api_key", "") or "").strip()
+        base_url = str(getattr(cfg, "base_url", "") or "").strip()
+        model = str(getattr(cfg, "model", "") or "").strip()
+        return cls(
+            model=model,
+            base_url=base_url or "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            api_key=api_key,
+            timeout_s=timeout_s,
+            temperature=0.2,
         )
 
     @property
     def usable(self) -> bool:
         """只有显式配置了视觉模型 + 有 API Key 才算可用。"""
         return bool(self.model) and bool(self.api_key)
+
+
+VisionConfigSource = VisionConfig | Callable[[], VisionConfig]
+
+
+def resolve_vision_config(source: Any) -> VisionConfig | None:
+    """解析静态 VisionConfig 或动态回调工厂。"""
+    if callable(source):
+        cfg = source()
+        return cfg if isinstance(cfg, VisionConfig) else None
+    return source if isinstance(source, VisionConfig) else None
 
 
 async def describe_image(cfg: VisionConfig, image_bytes: bytes, prompt: str,
@@ -85,7 +122,10 @@ async def describe_image(cfg: VisionConfig, image_bytes: bytes, prompt: str,
       各家模板字段不一，模型能力优先，不在这里做强解析。
     """
     if not cfg.usable:
-        raise VisionError("视觉模型未配置：检查环境变量 LOOM_VISION_MODEL / BAILIAN_API_KEY")
+        raise VisionError(
+            "视觉模型未配置：请在「模型配置」开启主模型视觉（main_vision），"
+            "或配置独立视觉环境变量 LOOM_VISION_MODEL / LOOM_VISION_API_KEY / BAILIAN_API_KEY"
+        )
     if not image_bytes:
         raise VisionError("image 字节为空")
     if not prompt.strip():

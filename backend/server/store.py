@@ -219,6 +219,8 @@ class TaskStore:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         # 懒创建：第一次真正用到时才 connect（init 里会用到）
         self._conn: sqlite3.Connection | None = None
+        # 若 init_sync 补过 task_projections 列，启动对账需全量重建一次（P1 §3.3）
+        self._projection_schema_upgraded: bool = False
 
     # ===================================================================== #
     # 连接与事务
@@ -685,6 +687,76 @@ class TaskStore:
     async def rebuild_projections(self, **kw: Any) -> int:
         return await asyncio.to_thread(self.rebuild_projections_sync, **kw)
 
+    def reconcile_projections_sync(self, *, rebuilt_at: float | None = None) -> dict[str, Any]:
+        """
+        增量对账并按需重建投影行（P1 §3.3）。
+
+        仅重放以下任务（跳过已一致的终态任务，避免冷启动全量反序列化事件流）：
+          1. 缺失投影行的任务；
+          2. 投影 event_count 与 task_events 实际条数不一致的任务；
+          3. 投影 last_ts 与 task_events 最新事件时间戳不一致的任务；
+          4. 投影 status 非终态（done / aborted / failed）的任务。
+        若本轮启动期间检测并升级了 task_projections 表结构，则全量重建一次。
+        """
+        now = rebuilt_at if rebuilt_at is not None else time.time()
+        if self._projection_schema_upgraded:
+            count = self.rebuild_projections_sync(rebuilt_at=now)
+            self._projection_schema_upgraded = False
+            return {"checked": count, "rebuilt": count, "skipped": 0, "full": True}
+
+        with self._tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                  t.task_id,
+                  e.cnt AS actual_events,
+                  e.max_ts AS actual_last_ts,
+                  p.task_id AS proj_task_id,
+                  p.status AS proj_status,
+                  p.event_count AS proj_events,
+                  p.last_ts AS proj_last_ts
+                FROM tasks t
+                INNER JOIN (
+                  SELECT task_id, COUNT(*) AS cnt, MAX(ts) AS max_ts
+                  FROM task_events
+                  GROUP BY task_id
+                ) e ON e.task_id = t.task_id
+                LEFT JOIN task_projections p ON p.task_id = t.task_id
+                """
+            ).fetchall()
+
+        terminal = ("done", "aborted", "failed")
+        dirty_ids: list[str] = []
+        for r in rows:
+            proj_tid = r["proj_task_id"]
+            actual_cnt = int(r["actual_events"] or 0)
+            proj_cnt = int(r["proj_events"] or 0)
+            actual_ts = float(r["actual_last_ts"] or 0.0)
+            proj_ts = float(r["proj_last_ts"] or 0.0)
+            proj_status = str(r["proj_status"] or "")
+            if (
+                proj_tid is None
+                or proj_cnt != actual_cnt
+                or abs(proj_ts - actual_ts) > 1e-6
+                or proj_status not in terminal
+            ):
+                dirty_ids.append(str(r["task_id"]))
+
+        rebuilt = 0
+        for tid in dirty_ids:
+            if self.rebuild_projection_sync(tid, rebuilt_at=now) is not None:
+                rebuilt += 1
+        checked = len(rows)
+        return {
+            "checked": checked,
+            "rebuilt": rebuilt,
+            "skipped": max(0, checked - rebuilt),
+            "full": False,
+        }
+
+    async def reconcile_projections(self, **kw: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(self.reconcile_projections_sync, **kw)
+
     def get_projection_sync(self, task_id: str) -> dict[str, Any] | None:
         """读单条投影行。"""
         with self._tx() as conn:
@@ -1105,6 +1177,7 @@ class TaskStore:
                         conn.execute(
                             f"ALTER TABLE task_projections ADD COLUMN {_col} {_ddl}"
                         )
+                        self._projection_schema_upgraded = True
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     async def init(self) -> None:

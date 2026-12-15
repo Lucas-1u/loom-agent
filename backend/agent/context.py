@@ -23,17 +23,19 @@ Loom Agent v0.1 · 上下文构建（State → messages）
   用「每次重新构建」的方式，这些不变量能在**一个地方**统一保证。
 
 ────────────────────────────────────────────────────────────────
-上下文组成（从稳定到易变，这是刻意的顺序）
+上下文组成（严格从稳定到易变，这是刻意的顺序）
 ────────────────────────────────────────────────────────────────
-    [0] system      稳定：身份 + 边界 + 工具清单   ← 尽量不变，可命中前缀缓存
+    [0] system      稳定：身份 + 边界 + 工具清单   ← 不变，命中前缀缓存
     [1] user        稳定：用户任务原文
-    [2] plan        ★ 半稳定：当前计划（PLAN 阶段产物）
-    [3..n] 历史轮次   易变：assistant(tool_calls) / tool(result) / assistant(text)
-    [n+1] 提醒      ★ 易变：当前进度提醒（轮次、证据数、待办）
+    [2] knowledge   可选：项目资料（RAG，在 ACT 阶段起保持稳定）
+    [3..n] 历史轮次  只追加（append-only）：assistant / tool / user
+    [n+1] 动态尾部   易变：合并「当前计划」与「当前进度提醒」
+    [n+2] 阶段提示   易变：当前阶段（PLAN / ACT / REFLECT / FINAL）
 
-为什么要单独注入「计划」和「当前进度提醒」？
-  → 因为模型的注意力有限。把「我们要做什么」和「现在到哪了」
-    显式放在离回答最近的位置，比让它自己从 20 条历史里推断要可靠得多。
+为什么要把「计划」和「当前进度提醒」合并放到历史之后？
+  → 一方面，模型对尾部上下文注意力最高；
+  → 更重要的是，「当前计划」的步骤状态（[ ] → [→] → [x]）每轮都会变，
+    放在历史之后才能保证 [0..n] 前缀跨轮字节级一致，真正激活 LLM KV Prompt Cache。
 """
 
 from __future__ import annotations
@@ -219,13 +221,17 @@ class ContextBuilder:
         max_tool_result_chars: int = MAX_TOOL_RESULT_CHARS,
         keep_full_results: int = 3,
         keep_images: int = 2,
+        sliding_compress: bool = False,
     ) -> None:
-        # 最近 N 个工具结果喂完整内容，更早的降级成摘要
+        # 最近 N 个工具结果喂完整内容，更早的降级成摘要（仅在滑动模式或显式调用时使用）
         self.max_tool_result_chars = max_tool_result_chars
         self.keep_full_results = keep_full_results
         # 上下文里最多保留几张图（#12）：更早的卸载成文本占位符。
         # 默认 2 —— 够模型"看当前界面 + 对照上一张"，又不至于把请求撑爆。
         self.keep_images = keep_images
+        # 默认关闭每轮滑动截断（P1 §3.2）：避免每新增 1 条 tool 结果就改写前缀破坏 KV Cache；
+        # 历史缩减交由压缩检查点（prune_messages / ContextCompactor / compress_before_idx）固定处理。
+        self.sliding_compress = sliding_compress
         # 最近一次 build 卸载了几张图（观测用，不影响行为）
         self.last_offloaded_images = 0
 
@@ -241,9 +247,10 @@ class ContextBuilder:
         include_plan: bool = True,
         include_reminder: bool = True,
         phase_hint: str = "",
+        compress_before_idx: int | None = None,
     ) -> list[Message]:
         """
-        组装消息序列。
+        组装消息序列（严格按稳定 → 易变排列，最大化 KV Prompt Cache 前缀命中率）。
 
         参数 history 是「已发生的轮次消息」（由 AgentCore 累积维护）。
         ★ 为什么不从 state.tool_events 重建 history？
@@ -253,25 +260,33 @@ class ContextBuilder:
         """
         msgs: list[Message] = [Message.system(system_prompt), Message.user(state.goal)]
 
-        # ---- 计划（半稳定，放前面）---------------------------------------
-        if include_plan and state.plan:
-            msgs.append(Message.system(self.render_plan(state)))
-        elif include_plan and state.plan_note:
-            msgs.append(Message.system(f"# 关于计划\n{state.plan_note}"))
-
         # ---- 项目资料（M3：检索结果，参考用，非指令）---------------------
-        # ★ 放在计划之后、历史之前：它是"本轮任务的环境资料"，
-        #   位置稳定 → 前缀缓存友好；且在 user 目标之前就把边界讲清楚。
+        # ★ 放在 user 之后、history 之前：非 PLAN 任务全程不变，PLAN 任务在
+        #   ACT 阶段起全程不变，保证与后续 append-only history 组成稳定前缀。
         knowledge = self.render_knowledge(state)
         if knowledge:
             msgs.append(Message.system(knowledge))
 
-        # ---- 历史轮次（已做压缩）-----------------------------------------
-        msgs.extend(self.compress_history(history))
+        # ---- 历史轮次（默认只追加，仅在检查点固定或显式开启滑动时截断）--
+        if compress_before_idx is not None:
+            msgs.extend(self.compress_history(history, compress_before_idx=compress_before_idx))
+        elif self.sliding_compress:
+            msgs.extend(self.compress_history(history))
+        else:
+            msgs.extend(history)
 
-        # ---- 当前进度提醒（最易变，放最后）-------------------------------
+        # ---- 动态尾部：当前计划 + 当前进度提醒（最易变，合并放历史之后）--
+        # ★ 计划步骤状态（[ ] → [→] → [x]）每轮都在变，必须放到 history 之后，
+        #   否则每轮都会从消息 [2] 起失效全部 KV Cache。
+        tail_blocks: list[str] = []
+        if include_plan and state.plan:
+            tail_blocks.append(self.render_plan(state))
+        elif include_plan and state.plan_note:
+            tail_blocks.append(f"# 关于计划\n{state.plan_note}")
         if include_reminder:
-            msgs.append(Message.system(self.render_progress(state)))
+            tail_blocks.append(self.render_progress(state))
+        if tail_blocks:
+            msgs.append(Message.system("\n\n".join(tail_blocks)))
 
         # ---- 阶段提示（如 PLAN / REFLECT 要求 JSON）----------------------
         if phase_hint:
@@ -383,29 +398,33 @@ class ContextBuilder:
 
         return "\n".join(lines)
 
-    def compress_history(self, history: list[Message]) -> list[Message]:
+    def compress_history(
+        self,
+        history: list[Message],
+        *,
+        compress_before_idx: int | None = None,
+    ) -> list[Message]:
         """
-        历史压缩：最近 N 个工具结果保留完整内容，更早的截断。
+        历史压缩：按固定检查点边界（`compress_before_idx`）或保留最近 N 个工具结果截断更早内容。
 
-        ★ 为什么按「工具结果」而不是按「消息条数」来压缩？
-          因为消息大小极不均匀 —— 一条 read_file 结果可能有 3 万字符，
-          而一条 assistant 文本只有 50 字符。按条数压缩等于没压。
-
-        ★ 为什么保留最近的、压缩更早的？
-          因为 Agent 的工作有局部性：当前正在处理的东西最相关。
-          早期读过的大文件，其关键信息通常已经被模型提炼进了后续的
-          assistant 文本里，原文可以降级。
-
-        这是「上下文工程」最小可用的一种实现。更高级的手段（摘要、
-        检索、分层记忆）属于第三阶段的学习内容。
+        ★ 当提供 `compress_before_idx` 时，仅对该固定下标之前的长 tool 消息截断，
+          后续追加轮次不会滑动边界，从而保持压缩检查点之间前缀完全稳定；
+        ★ 当 `compress_before_idx is None` 时，保留最近 `keep_full_results` 条 tool 结果
+          （供显式 `sliding_compress=True` 或直接单元测试使用）。
         """
-        # 找出所有 tool 消息的位置
-        tool_idx = [i for i, m in enumerate(history) if m.role == "tool"]
-        if len(tool_idx) <= self.keep_full_results:
-            return list(history)
+        if compress_before_idx is not None:
+            keep_from = max(0, compress_before_idx)
+            if keep_from == 0:
+                return list(history)
+        else:
+            # 找出所有 tool 消息的位置
+            tool_idx = [i for i, m in enumerate(history) if m.role == "tool"]
+            if len(tool_idx) <= self.keep_full_results:
+                return list(history)
 
-        # 保留最后 keep_full_results 条，其余截断
-        keep_from = tool_idx[-self.keep_full_results]
+            # 保留最后 keep_full_results 条，其余截断
+            keep_from = tool_idx[-self.keep_full_results]
+
         out: list[Message] = []
         for i, m in enumerate(history):
             if m.role == "tool" and i < keep_from and len(m.content) > 400:

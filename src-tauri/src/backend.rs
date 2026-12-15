@@ -27,26 +27,50 @@ const BACKEND_ADDR: &str = "127.0.0.1:8765";
 pub struct BackendProcess {
     /// `None` = 复用了已经运行的实例 —— 不是我们启动的，退出时**不许** kill
     child: Option<Child>,
+    /// 本机访问令牌（Tauri 拉起后端时生成并注入，绝不打印明文）
+    api_token: Option<String>,
 }
 
 impl BackendProcess {
+    /// 供前端 WebView 初始化脚本注入的一次性访问令牌
+    pub fn api_token(&self) -> Option<&str> {
+        self.api_token.as_deref()
+    }
+
     /// 启动后端并等待就绪（最多 15 秒）；已在运行则直接复用
     pub fn start(loom_root: &PathBuf) -> std::io::Result<BackendProcess> {
+        let env_token = std::env::var("LOOM_API_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         if is_ready() {
             println!("[loom] 8765 已在监听 —— 复用已有后端（退出时不会关掉它）");
-            return Ok(BackendProcess { child: None });
+            return Ok(BackendProcess {
+                child: None,
+                api_token: env_token,
+            });
         }
 
+        let token = match env_token {
+            Some(t) => t,
+            None => generate_api_token()?,
+        };
+
         let python = resolve_python(loom_root)?;
-        println!("[loom] 启动后端：{} -m backend.server（cwd={}）",
+        println!("[loom] 启动后端：{} -m backend.server（cwd={}，已启用本机访问令牌）",
                  python.display(), loom_root.display());
 
         let child = Command::new(&python)
             .args(["-m", "backend.server"])
+            .env("LOOM_API_TOKEN", &token)
             .current_dir(loom_root)
             .spawn()?;
 
-        let backend = BackendProcess { child: Some(child) };
+        let backend = BackendProcess {
+            child: Some(child),
+            api_token: Some(token),
+        };
         backend.wait_ready(Duration::from_secs(15))?;
         Ok(backend)
     }
@@ -76,6 +100,53 @@ impl Drop for BackendProcess {
             let _ = child.wait();
         }
     }
+}
+
+/// 生成 32 字节（64 位小写 hex）一次性随机访问令牌
+fn generate_api_token() -> std::io::Result<String> {
+    let mut bytes = [0u8; 32];
+    random_bytes(&mut bytes)?;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::other(format!(
+            "BCryptGenRandom 失败（NTSTATUS=0x{status:08x}）"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut f = std::fs::File::open("/dev/urandom")?;
+    f.read_exact(buf)
 }
 
 /// 8765 是否已经有人监听

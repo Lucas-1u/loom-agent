@@ -107,10 +107,17 @@ class TaskScheduler:
         spawner: object | None = None,
         readonly_registry: ToolRegistry | None = None,
         no_desktop_registry: ToolRegistry | None = None,
+        llm_settings: object | None = None,
+        has_explicit_vision: bool = False,
     ) -> None:
         self._store = store
         self._hub = hub
         self._adapter = adapter          # 无状态，可被多个任务共用
+        # ★ 2026-12-13：运行时可改的模型配置（前端「模型配置」面板）。
+        #   传了它 → 每个任务启动时按当时的配置取 adapter（换 key / 换模型
+        #   立刻对下一个任务生效）；不传 → 老行为，全程用启动时那一份。
+        self._llm_settings = llm_settings
+        self._has_explicit_vision = bool(has_explicit_vision)
         self._registry = registry
         # 步骤 7：read-only 会话模式用的工具子集（只含 risk=read）。
         # 不传 = 服务端不支持按模式切换（老行为，read-only 只声明不强制）。
@@ -227,6 +234,7 @@ class TaskScheduler:
         mode: str = "",
         web_search: bool = False,
         with_summary: bool = True,
+        model: str = "",
     ) -> dict[str, Any]:
         """
         从旧任务的某个轮次边界派生一个新任务（对比表 #57 P1 / #58 P3）。
@@ -244,6 +252,9 @@ class TaskScheduler:
         src = await self._store.get_task(source_task_id)
         if src is None:
             raise SchedulerError(f"源任务不存在：{source_task_id}")
+
+        # 模型：显式传了就用传的，否则继承源任务当时用的那个
+        model = model or str(src.get("model") or "")
 
         # 只从终态任务派生：运行中的任务历史还在写，截到一半没有意义
         if src.get("status") not in ("done", "failed", "aborted"):
@@ -336,7 +347,8 @@ class TaskScheduler:
             "parent_task_id": source_task_id,
             "goal": goal,
             "status": "created",
-            "model": "",
+            # 分支任务沿用源任务的模型（空 = 走当前全局配置）
+            "model": model,
             "workspace": workspace,
             "created_at": now,
             "started_at": None,
@@ -421,9 +433,17 @@ class TaskScheduler:
 
         return None
 
-    def _registry_for(self, task_id: str) -> ToolRegistry:
+    def _current_main_vision(self) -> bool:
+        """读取当前主模型是否启用了视觉输入（运行时设置优先，否则回退启动配置）。"""
+        if self._llm_settings is not None:
+            current = getattr(self._llm_settings, "current", None)
+            if current is not None and hasattr(current, "main_vision"):
+                return bool(getattr(current, "main_vision", False))
+        return bool(getattr(self._config, "main_vision", False))
+
+    def _registry_for(self, task_id: str, *, main_vision: bool | None = None) -> ToolRegistry:
         """
-        按任务的会话模式 + 联网搜索开关挑注册表。
+        按任务的会话模式 + 联网搜索开关 + 视觉能力状态挑注册表。
 
         read-only            → 只读视图（真强制：写/执行工具根本没注册）
         workspace-write / full-access → 剔除桌面工具的注册表
@@ -432,6 +452,11 @@ class TaskScheduler:
         ★ 联网搜索开关（对比表 #21）：web_search 工具默认注册在 readonly 组
           （risk=READ），但任务级开关决定它是否可见——关闭时从注册表里剔除
           （服务端真强制，模型看不到这个工具，不会去调）。
+
+        ★ 思考 + 多模态统一：
+          - main_vision=False 且无独立 LOOM_VISION_MODEL：剔除 view_image / vision_look / desktop_locate；
+          - main_vision=True 且无独立 LOOM_VISION_MODEL：保留 view_image / desktop_locate，
+            剔除冗余的 vision_look（主模型已直接看图，不必再绕一圈问自己）。
 
         ★ 非法模式这里不拦：它会在 core.run 里抛 ValueError，任务以 failed 收尾，
           这样错误出现在**任务该出现的地方**（而不是调度器里静默降级）。
@@ -446,11 +471,23 @@ class TaskScheduler:
         else:
             reg = self._registry
 
-        # ---- 联网搜索开关：关闭时剔除 web_search 工具 ----
-        # ★ 用 without()（保留分组与工具实例），不用 filter()：
-        #   filter 会把幸存工具全塞进 group="filtered"，丢掉 readonly/exec 语义。
+        mv = self._current_main_vision() if main_vision is None else bool(main_vision)
+        drop: list[str] = []
         if not self._web_search_of.get(task_id, False) and "web_search" in reg.names:
-            reg = reg.without("web_search")
+            drop.append("web_search")
+        if not mv:
+            if "view_image" in reg.names:
+                drop.append("view_image")
+            if not self._has_explicit_vision:
+                if "vision_look" in reg.names:
+                    drop.append("vision_look")
+                if "desktop_locate" in reg.names:
+                    drop.append("desktop_locate")
+        elif not self._has_explicit_vision and "vision_look" in reg.names:
+            drop.append("vision_look")
+
+        if drop:
+            reg = reg.without(*drop)
         return reg
 
     # ===================================================================== #
@@ -615,6 +652,29 @@ class TaskScheduler:
             )
         return summary
 
+    def _adapter_for(self, row: dict[str, Any]) -> ModelAdapter:
+        """这个任务该用哪个 adapter。
+
+        ★ 2026-12-13：模型可以在界面上换（`/api/settings/llm`），所以 adapter
+          不能再是"启动时建一次、全程共用"的常量。规则：
+            · 装了 LlmSettingsManager → 按**此刻**的配置取（换 key 立刻生效）；
+            · 任务自己带 model（前端在输入框右下角选了模型）→ 顶到候选第一位；
+            · 没装（老调用方 / 自检脚本）→ 退回启动时那一份，行为与以前一致。
+        """
+        if self._llm_settings is None:
+            return self._adapter
+        wanted = str(row.get("model") or "")
+        try:
+            return self._llm_settings.get_adapter(wanted)  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001 —— 造 adapter 失败不能把任务吞掉
+            # 配置被改坏了（比如 key 被清空）：用启动时的 adapter 兜底，
+            # 但要把原因说出来，否则用户只会看到"任务莫名失败"。
+            log.warning(
+                "任务 %s 按当前模型配置建 adapter 失败，退回启动时的配置：%s: %s",
+                row.get("task_id") or "?", type(exc).__name__, exc,
+            )
+            return self._adapter
+
     async def _launch(self, task_id: str) -> None:
         """真正启动一个任务（锁外执行）。"""
         session_id = self._session_of.get(task_id, "")
@@ -633,9 +693,13 @@ class TaskScheduler:
         # ★ 三个上限的默认值都是 0 = 不设上限（用户 2026-11-13 要求）。
         #   真正兜底的刹车仍在：软熔断（同参重复）、连续错误、无进展终止。
         mode = self._mode_of.get(task_id, "")
+        task_main_vision = self._current_main_vision()
         task_config = self._config
-        if mode == "desktop":
+        if mode == "desktop" or getattr(task_config, "main_vision", False) != task_main_vision:
             task_config = copy.copy(self._config)
+        if getattr(task_config, "main_vision", False) != task_main_vision:
+            task_config.main_vision = task_main_vision
+        if mode == "desktop":
             task_config.max_seconds = getattr(self._config, "desktop_max_seconds", 0.0)
             task_config.max_turns = getattr(self._config, "desktop_max_turns", 0)
             task_config.max_tool_calls = getattr(self._config, "desktop_max_tool_calls", 0)
@@ -657,9 +721,9 @@ class TaskScheduler:
             allowed_paths=allowed_paths,
             forbidden_paths=forbidden_paths,
             session_mode=mode,
-            adapter=self._adapter,
+            adapter=self._adapter_for(row),
             # 步骤 7：read-only 任务拿到的是只读视图（写工具未注册）
-            registry=self._registry_for(task_id),
+            registry=self._registry_for(task_id, main_vision=task_main_vision),
             config=task_config,
             hub=self._hub,
             store=self._store,

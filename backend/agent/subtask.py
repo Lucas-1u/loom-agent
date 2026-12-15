@@ -135,6 +135,10 @@ class SubtaskSpawner:
         approval_timeout_s: float = 60.0,
         timeout_s: float = 240.0,
         child_use_plan_phase: bool = False,
+        adapter_factory: Any = None,
+        registry_factory: Any = None,
+        history_sink_factory: Any = None,
+        main_vision_provider: Any = None,
     ) -> None:
         self.store = store
         self.adapter = adapter
@@ -151,11 +155,16 @@ class SubtaskSpawner:
         self.approval_timeout_s = approval_timeout_s
         self.timeout_s = timeout_s
         self.child_use_plan_phase = child_use_plan_phase
+        self.adapter_factory = adapter_factory
+        self.registry_factory = registry_factory
+        self.history_sink_factory = history_sink_factory
+        self.main_vision_provider = main_vision_provider
 
     # ---- 内部：为下一层准备（层级 +1，其余继承）------------------------
-    def _child_spawner(self, session_id: str) -> "SubtaskSpawner":
+    def _child_spawner(self, session_id: str, *, registry: Any = None) -> "SubtaskSpawner":
         return SubtaskSpawner(
-            store=self.store, adapter=self.adapter, registry=self.registry,
+            store=self.store, adapter=self.adapter,
+            registry=registry if registry is not None else self.registry,
             config=self.config, hub=self.hub, session_id=session_id,
             depth=self.depth + 1, max_depth=self.max_depth,
             max_children=self.max_children,
@@ -165,7 +174,51 @@ class SubtaskSpawner:
             child_use_plan_phase=self.child_use_plan_phase,
             approval_timeout_s=self.approval_timeout_s,
             timeout_s=self.timeout_s,
+            adapter_factory=self.adapter_factory,
+            registry_factory=self.registry_factory,
+            history_sink_factory=self.history_sink_factory,
+            main_vision_provider=self.main_vision_provider,
         )
+
+    def _resolve_adapter(self, model: str = "") -> Any:
+        """优先从运行时模型配置工厂取 adapter，失败则回退启动时默认 adapter。"""
+        if self.adapter_factory is not None:
+            try:
+                return self.adapter_factory(model or "")
+            except Exception as exc:  # noqa: BLE001 —— 运行时取 adapter 失败时兜底回退
+                log.warning("子任务获取运行时 adapter 失败，回退默认 adapter：%s: %s",
+                            type(exc).__name__, exc)
+        return self.adapter
+
+    def _resolve_registry(self, *, registry: Any = None, session_mode: str = "") -> Any:
+        """
+        解析子任务应使用的注册表，防止子任务越过父任务权限模式或工具开关。
+
+        优先级：显式传入父任务注册表 > registry_factory(session_mode) > 本地兜底筛选 > self.registry。
+        """
+        if registry is not None:
+            return registry
+        mode = (session_mode or "").strip().lower()
+        if self.registry_factory is not None and mode:
+            try:
+                resolved = self.registry_factory(mode)
+                if resolved is not None:
+                    return resolved
+            except Exception as exc:  # noqa: BLE001
+                log.warning("子任务按模式 %s 获取注册表失败，回退兜底筛选：%s: %s",
+                            mode, type(exc).__name__, exc)
+        if self.registry is None:
+            return None
+        if mode == "read-only" and hasattr(self.registry, "readonly_view"):
+            return self.registry.readonly_view()
+        if mode in ("workspace-write", "full-access"):
+            desktop_names = [n for n in getattr(self.registry, "names", []) if "desktop" in n]
+            if desktop_names and hasattr(self.registry, "without"):
+                reg = self.registry
+                for name in desktop_names:
+                    reg = reg.without(name)
+                return reg
+        return self.registry
 
     def _reject(self, reason: str) -> SubtaskResult:
         return SubtaskResult(status="rejected", end_reason="spawn_rejected", error=reason)
@@ -179,11 +232,13 @@ class SubtaskSpawner:
         workspace: str,
         allowed_paths: list[str] | None = None,
         forbidden_paths: list[str] | None = None,
+        session_mode: str = "",
+        registry: Any = None,
         cancel_event: Any = None,
     ) -> SubtaskResult:
         from ..events import EventBus
         from ..agent.core import AgentCore, AgentConfig
-        from ..server.runtime import StoreHistorySink
+        from .history_log import StoreHistorySink
 
         goal = (goal or "").strip()
         if not goal:
@@ -209,6 +264,9 @@ class SubtaskSpawner:
 
         session_id = parent.get("session_id") or self.session_id
         child_id = new_task_id()
+        parent_model = str(parent.get("model") or "")
+        child_adapter = self._resolve_adapter(parent_model)
+        child_registry = self._resolve_registry(registry=registry, session_mode=session_mode)
 
         # ---- ② 落库（parent_task_id 在这里写死，不是事后补）-------------
         await self.store.create_task({
@@ -217,7 +275,7 @@ class SubtaskSpawner:
             "parent_task_id": parent_task_id,
             "goal": goal,
             "status": "running",
-            "model": parent.get("model", ""),
+            "model": parent_model or getattr(child_adapter, "model", ""),
             "workspace": workspace,
         })
         await self.store.mark_started(child_id)
@@ -234,6 +292,12 @@ class SubtaskSpawner:
             bus.subscribe(_forward)
 
         # ---- ④ 构造子 Agent（预算更小、引擎继承父任务）----------------
+        child_main_vision = getattr(self.config, "main_vision", False)
+        if self.main_vision_provider is not None:
+            try:
+                child_main_vision = bool(self.main_vision_provider())
+            except Exception:  # noqa: BLE001
+                pass
         child_cfg = AgentConfig(
             max_turns=min(self.child_max_turns, getattr(self.config, "max_turns", 20)),
             max_seconds=min(self.child_max_seconds, getattr(self.config, "max_seconds", 300.0)),
@@ -247,18 +311,25 @@ class SubtaskSpawner:
             stream=getattr(self.config, "stream", True),
             compact_max_chars=getattr(self.config, "compact_max_chars", 60_000),
             compact_keep_turns=getattr(self.config, "compact_keep_turns", 3),
+            image_keep_recent=getattr(self.config, "image_keep_recent", 2),
+            main_vision=child_main_vision,
             budget_extend_turns=getattr(self.config, "budget_extend_turns", 10),
             budget_extend_enabled=getattr(self.config, "budget_extend_enabled", True),
             # ★ 引擎与父任务一致（M4.3 起默认 graph；显式 legacy 时也跟着 legacy）
             orchestrator=getattr(self.config, "orchestrator", "graph"),
             rag_auto=getattr(self.config, "rag_auto", True),
         )
+        child_history_sink = (
+            self.history_sink_factory(self.store)
+            if self.history_sink_factory is not None
+            else (StoreHistorySink(self.store) if self.store is not None else None)
+        )
         core = AgentCore(
-            self.adapter, self.registry,
+            child_adapter, child_registry,
             config=child_cfg,
             bus=bus,
-            history_sink=StoreHistorySink(self.store),
-            spawner=self._child_spawner(session_id),
+            history_sink=child_history_sink,
+            spawner=self._child_spawner(session_id, registry=child_registry),
         )
 
         # ---- ⑤ 串行执行 + 超时 / 取消联动 -----------------------------
@@ -266,7 +337,8 @@ class SubtaskSpawner:
         result = SubtaskResult(task_id=child_id, engine=child_cfg.orchestrator)
         runner = asyncio.create_task(
             core.run(goal, workspace=workspace, task_id=child_id,
-                     allowed_paths=allowed_paths, forbidden_paths=forbidden_paths)
+                     allowed_paths=allowed_paths, forbidden_paths=forbidden_paths,
+                     session_mode=session_mode)
         )
         cancel_waiter = None
         if cancel_event is not None:
@@ -329,7 +401,7 @@ class SubtaskSpawner:
             ]
             result.changes = [dict(c) if isinstance(c, dict) else {"detail": str(c)}
                               for c in state.change_records]
-            result.evidence = _evidence_of(core, state)
+            result.evidence = await _evidence_of(core, state)
             try:
                 await self.store.save_task(
                     child_id,
@@ -359,6 +431,8 @@ class SubtaskSpawner:
         workspace: str,
         allowed_paths: list[str] | None = None,
         forbidden_paths: list[str] | None = None,
+        session_mode: str = "",
+        registry: Any = None,
         cancel_event: Any = None,
     ) -> ParallelSpawnResult:
         """
@@ -405,6 +479,8 @@ class SubtaskSpawner:
                     workspace=workspace,
                     allowed_paths=allowed_paths,
                     forbidden_paths=forbidden_paths,
+                    session_mode=session_mode,
+                    registry=registry,
                     cancel_event=cancel_event,
                 )
             )
@@ -477,12 +553,12 @@ async def _settle(task: asyncio.Task, *, timeout: float) -> Any:
         return None
 
 
-def _evidence_of(core: Any, state: Any) -> dict[str, Any]:
+async def _evidence_of(core: Any, state: Any) -> dict[str, Any]:
     """
     取子任务的证据等级（复用既有 `_verification_view`，不另造一套分级）。
     """
     try:
-        ev, risks = core._verification_view(state)
+        ev, risks = await core._verification_view(state)
         out = dict(ev or {})
         if risks:
             out["risks"] = [

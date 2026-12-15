@@ -140,82 +140,30 @@ class GraphTaskEngine:
     # 节点
     # ------------------------------------------------------------------ #
     async def node_budget(self, state: GraphState) -> dict[str, Any]:
-        """每轮入口：取消 / 预算（含有界续期）/ 错误熔断 —— 与 legacy 循环顶部一致。"""
+        """每轮入口：取消 / 预算（含有界续期）/ 错误熔断 —— 与 legacy 共用 _pre_turn_check。"""
         core, st = self.core, self.core._state
         self._trace("budget")
 
-        # ---- 取消（优先级最高，不可被续期覆盖）--------------------------
-        if core._cancel_event is not None and core._cancel_event.is_set():
-            st.finish(TaskStatus.ABORTED,
-                      core._fallback_answer(st, "cancelled"), "cancelled")
-            core.bus.task_end("aborted", st.final_answer, "cancelled")
-            return {"phase": "budget", "route": "END", "note": "cancelled"}
-
-        # ---- 预算（含一次有界续期）--------------------------------------
-        violation = st.budget_violation()
-        if violation is not None:
-            kind, limit, used = violation
-            verdict = core._budget_verdict(st, kind)
-            # ★ 轮次续期与秒数续期共用 budget_extended：整个任务生命周期
-            #   只续一次，续的是轮次还是秒数由 kind 决定。与 legacy _loop 同源。
-            extended = False
-            if not st.budget_extended:
-                if kind == "turns" and verdict["extend"]:
-                    st.budget_extended = True
-                    extra = core.config.budget_extend_turns
-                    st.budgets.max_turns += extra
-                    st.budget_reason = f"{verdict['label']}（续期 +{extra} 轮）"
-                    core.bus.error("budget_extended",
-                                   f"预算续期 +{extra} 轮：{verdict['label']}",
-                                   fatal=False, turn=st.turn)
-                    extended = True
-                elif kind == "seconds" and verdict["extend_seconds"]:
-                    # ★ 秒数续期（第七批，新增）：墙钟预算此前无续期，一过上限
-                    #   直接砍。补一个同构的有界续期：仍在推进、无循环/冲突就
-                    #   续一次 +budget_extend_seconds。与轮次续期共用标志，只续一次。
-                    st.budget_extended = True
-                    extra = core.config.budget_extend_seconds
-                    st.budgets.max_seconds += extra
-                    st.budget_reason = f"{verdict['label']}（秒数续期 +{extra}s）"
-                    core.bus.error("budget_extended",
-                                   f"秒数预算续期 +{extra:.0f}s：{verdict['label']}",
-                                   fatal=False, turn=st.turn)
-                    extended = True
-            if extended:
-                return {"phase": "budget", "route": "act",
-                        "note": verdict["label"], "turns": st.turn}
-            st.budget_reason = verdict["label"] if kind == "turns" else f"budget_{kind}"
-            core.bus.budget_exceeded(kind, limit, used, turn=st.turn)
-            st.finish(TaskStatus.ABORTED, core._fallback_answer(st, f"budget_{kind}"),
-                      f"budget_{kind}")
-            core.bus.task_end("aborted", st.final_answer, f"budget_{kind}")
-            return {"phase": "budget", "route": "END", "note": f"budget_{kind}"}
-
-        # ---- 连续错误熔断 ------------------------------------------------
-        if st.consecutive_errors >= st.budgets.max_errors:
-            core.bus.budget_exceeded("errors", st.budgets.max_errors, st.consecutive_errors)
-            st.finish(TaskStatus.ABORTED, core._fallback_answer(st, "too_many_errors"),
-                      "too_many_errors")
-            core.bus.task_end("aborted", st.final_answer, "too_many_errors")
-            return {"phase": "budget", "route": "END", "note": "too_many_errors"}
-
-        # ---- 新一轮 ------------------------------------------------------
-        # PLAN 只跑一次：plan 或 plan_note 已设置就不再规划
-        #（legacy 语义：use_plan_phase 时 _plan_phase 自消耗 1 轮）
-        if core.config.use_plan_phase and not st.plan and not st.plan_note:
+        action, note = core._pre_turn_check(st)
+        if action == "stop":
+            return {"phase": "budget", "route": "END", "note": note}
+        if action == "proceed" and core._should_plan(st):
             return {"phase": "budget", "route": "plan", "turns": st.turn}
+
         st.next_turn()
 
         # Checkpoint：每轮开始前（对齐 DSH agent/pre-step）
         # 与 legacy _loop 的 at_turn_start checkpoint 同源；不传 store 时跳过
         if core._checkpoint_store is not None and core._checkpoint_policy is not None:
-            core._ckpt_save(
+            ref = core._ckpt_save(
                 core._checkpoint_store, st,
                 phase="at_turn_start",
                 policy=core._checkpoint_policy,
             )
+            if ref is not None:
+                core._checkpoint_count += 1
 
-        return {"phase": "budget", "route": "act", "turns": st.turn}
+        return {"phase": "budget", "route": "act", "note": note, "turns": st.turn}
 
     async def node_plan(self, state: GraphState) -> dict[str, Any]:
         """首轮规划（可关闭）。模型失败时任务已在节点内收尾 → END。"""
@@ -249,10 +197,11 @@ class GraphTaskEngine:
         return {"phase": "tools", "route": "reflect"}
 
     async def node_reflect(self, state: GraphState) -> dict[str, Any]:
-        """REFLECT 自评：可能内部收尾（done → final）→ END；否则回 budget。"""
+        """REFLECT 自评：按需/显式开启时运行，可能内部收尾（done → final）→ END；否则回 budget。"""
         core, st = self.core, self.core._state
         self._trace("reflect")
-        if core.config.use_reflect_phase:
+        should_ref, _ = core._should_reflect(st)
+        if should_ref:
             finished = await core._reflect_phase(st)
             if finished:
                 return {"phase": "reflect", "route": "END", "note": "reflect_done"}

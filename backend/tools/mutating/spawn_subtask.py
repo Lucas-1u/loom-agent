@@ -25,6 +25,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..base import ErrorKind, Tool, ToolContext, ToolResult, timed
+from ...agent.scope import within_allowed
 from ...agent.state import RiskLevel
 
 
@@ -88,12 +89,24 @@ class SpawnSubtaskTool(Tool):
                     duration_ms=t.ms,
                 )
 
+            req_allowed = list(args.get("allowed_paths") or [])
+            parent_allowed = list(ctx.allowed_paths) if ctx.allowed_paths else None
+            if req_allowed and parent_allowed:
+                effective_allowed = [
+                    p for p in req_allowed if within_allowed(p, parent_allowed)
+                ] or list(parent_allowed)
+            else:
+                effective_allowed = req_allowed or parent_allowed
+            effective_forbidden = list(ctx.forbidden_paths) if ctx.forbidden_paths else None
+
             result = await spawner.spawn(
                 goal=goal,
                 parent_task_id=ctx.task_id,
                 workspace=ctx.workspace,
-                allowed_paths=list(args.get("allowed_paths") or []) or None,
-                forbidden_paths=None,
+                allowed_paths=effective_allowed,
+                forbidden_paths=effective_forbidden,
+                session_mode=getattr(ctx, "session_mode", ""),
+                registry=getattr(ctx, "registry", None),
                 cancel_event=getattr(ctx, "cancel_event", None),
             )
             data = result.to_dict()

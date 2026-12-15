@@ -284,7 +284,7 @@ async def main() -> int:
             ModelReply(content='{"progress":"读到了","next_action":"finish","done":true}'),
         ]
     )
-    core11 = AgentCore(adapter11, build_default_registry(), config=AgentConfig(max_turns=6, min_evidence=1), bus=bus11)
+    core11 = AgentCore(adapter11, build_default_registry(), config=AgentConfig(max_turns=6, min_evidence=1, reflect_mode="always"), bus=bus11)
     await core11.run("读 app.py", workspace=ws)
     await bus11.drain()
 

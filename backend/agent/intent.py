@@ -24,7 +24,97 @@ from typing import Any, Callable
 # --------------------------------------------------------------------------- #
 # 任务意图
 # --------------------------------------------------------------------------- #
-INTENTS = ("diagnostic", "repair", "test_authoring", "verification", "implementation", "unknown")
+INTENTS = ("diagnostic", "repair", "test_authoring", "verification", "implementation", "chat", "unknown")
+
+# --------------------------------------------------------------------------- #
+# 轻量/对话型任务 Fast-Path 判定（P1 §3.1）
+# --------------------------------------------------------------------------- #
+# 工程 / 工作区 / 执行 / 工具 / 桌面 / 搜索 / CAD 关键词：
+# 命中任意一项即拒绝走 chat fast-path（宁可漏判，也不误放真实工程任务）。
+_NON_CHAT_KEYWORDS = (
+    "项目", "仓库", "代码库", "当前目录", "目录", "工作区", "文件", "源码", "代码",
+    "模块", "函数", "类", "配置", "日志", "数据库", "表", "接口", "api",
+    "bug", "报错", "错误", "异常", "失败", "测试", "pytest", "npm", "git", "docker",
+    "编译", "构建", "运行", "执行", "命令", "终端", "脚本", "重构", "部署",
+    "技术栈", "架构", "依赖", "读一下", "读取", "查看", "列目录", "列出",
+    "搜索", "搜一下", "查一下", "联网", "网页", "截图", "截屏", "屏幕", "桌面",
+    "点击", "打开", "窗口", "solidworks", "cad", "零件", "装配", "工程图",
+    "技能", "skill", "历史", "会话", "子任务", "工作流", "派个生", "处理一下",
+)
+
+_CHAT_GREETING_RE = re.compile(
+    r"^(?:你好|您好|嗨|哈喽|早安|早上好|下午好|晚上好|谢谢|多谢|感谢|再见|拜拜|"
+    r"在吗|你是谁|介绍一下你自己|hi|hello|hey|thanks|thank you|who are you)[!！。.~～\s]*$",
+    re.IGNORECASE,
+)
+_CHAT_ARITH_RE = re.compile(
+    r"\d+\s*[+\-*/×÷=]\s*\d+|\d+.*?(?:等于几|等于多少|是多少|怎么算)|(?:等于几|等于多少)"
+)
+_CHAT_QA_SIGNALS = (
+    "只回答", "直接回答", "一句话回答", "翻译", "润色", "改写", "讲个笑话", "写一首",
+)
+_CHAT_CN_CONCEPT_RE = re.compile(r"^(?:什么是|谁是|什么叫)\s*\S+")
+_CHAT_EN_QA_RE = re.compile(r"^(?:what is|who is|how does|why does|explain)\b", re.IGNORECASE)
+_CHAT_FILE_EXT_RE = re.compile(
+    r"(?:^|[\s`'\"(])[\w./\\-]+\.(?:py|ts|tsx|js|jsx|json|md|yaml|yml|toml|"
+    r"sql|html|css|txt|log|bat|sh|rs|go|java|cpp|c|h|sldprt|sldasm)\b",
+    re.IGNORECASE,
+)
+
+
+def is_lightweight_chat(
+    goal: str,
+    *,
+    forbidden_paths: list[str] | None = None,
+    allowed_paths: list[str] | None = None,
+) -> tuple[bool, str]:
+    """
+    判定任务是否为无需读写工作区、无需规划与检索的轻量纯对话/常识问答。
+
+    ★ 保守原则：先过六道硬否定守卫，任一命中即判 False（宁可漏判也不误伤工程任务）。
+    """
+    raw = (goal or "").strip()
+    if not raw or len(raw) > 200:
+        return False, ""
+
+    low = _norm(raw)
+
+    # ① 用户显式约束或路径范围约束 → 非纯对话
+    cons = extract_constraints(raw)
+    if any(cons.values()) or extract_scoped_forbidden(raw) or extract_scoped_allowed(raw):
+        return False, ""
+    if forbidden_paths:
+        return False, ""
+    if allowed_paths and any(p not in ("", ".") for p in allowed_paths):
+        return False, ""
+
+    # ② 明确的动手/创建/修改诉求 → 非纯对话
+    if has_write_demand(raw)[0]:
+        return False, ""
+
+    # ③ 提及具体路径、路径分隔符、常见工程文件后缀或反引号代码标识 → 非纯对话
+    if extract_mentioned_paths(raw) or "/" in raw or "\\" in raw:
+        return False, ""
+    if _CHAT_FILE_EXT_RE.search(raw) or "`" in raw:
+        return False, ""
+
+    # ④ 命中工程 / 工具 / 桌面 / 搜索 / CAD 关键词 → 非纯对话
+    if any(k in low for k in _NON_CHAT_KEYWORDS):
+        return False, ""
+
+    # ⑤ 命中执行/改动类意图关键词 → 非纯对话
+    for intent_name in ("repair", "test_authoring", "verification", "implementation"):
+        if any(w in low for w in _INTENT_KEYWORDS[intent_name]):
+            return False, ""
+
+    # ---- 通过全部否定守卫后，命中正向纯对话/问答信号才判定为 chat ----
+    if _CHAT_GREETING_RE.match(raw):
+        return True, "轻量问候/寒暄（无工作区或工具诉求）"
+    if _CHAT_ARITH_RE.search(low):
+        return True, "轻量算术/简单计算问答（无工作区或工具诉求）"
+    if any(s in low for s in _CHAT_QA_SIGNALS) or _CHAT_CN_CONCEPT_RE.match(raw) or _CHAT_EN_QA_RE.match(raw):
+        return True, "纯文本/常识问答（无工作区或工具诉求）"
+    return False, ""
 
 # 每类意图的关键词。顺序即优先级描述里的"任务描述分类"层。
 _INTENT_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -154,6 +244,14 @@ def classify_intent(goal: str, *, forbidden_paths: list[str] | None = None) -> I
         out.intent = "verification"
         out.confidence = "high"
         out.reasons.append("用户要求跑测试且禁止改测试 → 验证任务")
+        return out
+
+    # ---- 2b. 轻量纯对话/常识问答 Fast-Path（P1 §3.1） ----
+    is_chat, chat_reason = is_lightweight_chat(goal, forbidden_paths=forbidden_paths)
+    if is_chat:
+        out.intent = "chat"
+        out.confidence = "high"
+        out.reasons.append(chat_reason)
         return out
 
     # ---- 3. 关键词 ----

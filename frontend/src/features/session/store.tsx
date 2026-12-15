@@ -14,6 +14,7 @@ import { workspaceKey } from "./workspace";
 import { DEMO_ALLOWED } from "../../services/config";
 import { DEMO_SEED } from "../../services/mock";
 import type { GapInfo, StreamState } from "../../services/eventStream";
+import type { LlmSettings } from "../../services/api";
 
 /**
  * 应用运行模式
@@ -91,6 +92,23 @@ export interface LoomStore {
    */
   webSearchReady: boolean;
 
+  /**
+   * 运行时模型配置（2026-12-13，右上角「模型配置」面板）。
+   *
+   * ★ 数据来自后端 `GET /api/settings/llm`，**永远不含 API Key 明文**
+   *   （只有 `api_key_set: boolean`）。这是故意的：key 只在服务端内存里，
+   *   前端既不需要也没法用它。
+   * ★ null = 还没拉到 / 后端没启用（501）→ 模型选择器退回只读显示。
+   */
+  llm: LlmSettings | null;
+  /**
+   * 下一条任务用哪个模型（输入框右下角选的那个）。
+   *
+   * ★ 与 `sessionMode` / `webSearch` 同性质：改的是"下一条"。
+   *   空字符串 = 用后端当前配置里的默认模型。
+   */
+  taskModel: string;
+
   /** 全局 SSE id 游标：去重基准 + 重连补发的 since */
   lastEventId: number;
   /** 收到的缺口通知（stream.gap），UI 据此提示"事件不完整" */
@@ -132,6 +150,10 @@ export type LoomAction =
   | { type: "SET_STREAM_STATE"; state: StreamState }
   | { type: "SET_CONNECTION"; connection: ConnectionState }
   | { type: "SET_MODEL"; model: string }
+  /** 运行时模型配置（供应商 / base_url / 预设模型 / key 是否已填） */
+  | { type: "SET_LLM"; llm: LlmSettings | null }
+  /** 下一条任务用哪个模型；空串 = 用后端当前默认 */
+  | { type: "SET_TASK_MODEL"; model: string }
   | { type: "CREATE_SESSION"; session: Session }
   | { type: "SET_ACTIVE_SESSION"; sessionId: string }
   | { type: "SET_ACTIVE_TASK"; taskId: string | null }
@@ -186,6 +208,8 @@ export function emptyStore(): LoomStore {
     taskModes: {},
     webSearch: false,
     webSearchReady: true,
+    llm: null,
+    taskModel: "",
     lastEventId: 0,
     gaps: [],
     protocolDrift: [],
@@ -277,41 +301,105 @@ function makeInitialState(): LoomStore {
 // 内部工具
 // --------------------------------------------------------------------------- //
 /** 按 seq 合并去重（幂等：SSE 重连重复推送不会重复渲染） */
-function mergeEvents(existing: EventEnvelope[], incoming: EventEnvelope[]): EventEnvelope[] {
+export function mergeEvents(existing: EventEnvelope[], incoming: EventEnvelope[]): EventEnvelope[] {
+  if (!incoming.length) return existing;
+
+  // ---- O(1) 单条事件快路径（高频 SSE delta 默认走这里）----
+  if (incoming.length === 1) {
+    const ev = incoming[0];
+    const n = existing.length;
+    if (n === 0) return [ev];
+
+    const lastSeq = existing[n - 1].seq;
+    if (ev.seq > lastSeq) {
+      // 单调递增：不建 Set、不排序，直接尾部追加
+      return [...existing, ev];
+    }
+    if (ev.seq === lastSeq) {
+      // 尾部重复：O(1) 返回原引用
+      return existing;
+    }
+
+    // 乱序/补发：existing 保持按 seq 严格递增，O(log N) 二分查找定位
+    let lo = 0;
+    let hi = n - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const midSeq = existing[mid].seq;
+      if (midSeq === ev.seq) return existing; // 重复事件
+      if (midSeq < ev.seq) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return [...existing.slice(0, lo), ev, ...existing.slice(lo)];
+  }
+
+  // ---- 批量路径（历史回填 / 断线重连补发）----
   const seen = new Set(existing.map((e) => e.seq));
-  const added = incoming.filter((e) => !seen.has(e.seq));
+  const added: EventEnvelope[] = [];
+  let addedSorted = true;
+  let prevAddedSeq = -Infinity;
+
+  for (const e of incoming) {
+    if (seen.has(e.seq)) continue;
+    seen.add(e.seq);
+    if (e.seq <= prevAddedSeq) addedSorted = false;
+    prevAddedSeq = e.seq;
+    added.push(e);
+  }
   if (!added.length) return existing; // 引用不变 → 避免无谓重渲染
+
+  if (addedSorted && (existing.length === 0 || added[0].seq > existing[existing.length - 1].seq)) {
+    return [...existing, ...added];
+  }
   return [...existing, ...added].sort((a, b) => a.seq - b.seq);
 }
 
-/** 从事件流推断任务状态（不依赖前端计时器） */
-function taskFromEvents(task: Task, events: EventEnvelope[]): Task {
+/** O(1) 增量将单条事件投影到 Task；若任务字段未变化则返回原引用 */
+export function applyEventToTask(task: Task, ev: EventEnvelope): Task {
+  const prevTurn = task.turn ?? 0;
+  const prevEndReason = task.end_reason ?? "";
+  const prevResult = task.result ?? "";
+
   let status: TaskStatus = task.status;
-  let endReason = task.end_reason ?? "";
-  let result = task.result ?? "";
+  let endReason = prevEndReason;
+  let result = prevResult;
   let endedAt = task.ended_at;
-  let turn = task.turn ?? 0;
+  let turn = ev.turn > prevTurn ? ev.turn : prevTurn;
 
-  for (const ev of events) {
-    if (ev.turn > turn) turn = ev.turn;
-
-    if (ev.type === "approval.request") {
-      status = "awaiting_approval";
-    } else if (ev.type === "approval.decision") {
-      status = "running";
-    } else if (ev.type === "final_answer") {
-      const d = ev.data as { text?: string };
-      if (d.text) result = d.text;
-    } else if (ev.type === "task.end") {
-      const d = ev.data as { status?: TaskStatus; reason?: string; answer?: string };
-      status = d.status ?? status;
-      endReason = d.reason ?? endReason;
-      if (d.answer) result = d.answer;
-      endedAt = ev.ts;
-    }
+  if (ev.type === "approval.request") {
+    status = "awaiting_approval";
+  } else if (ev.type === "approval.decision") {
+    status = "running";
+  } else if (ev.type === "final_answer") {
+    const d = ev.data as { text?: string };
+    if (d.text) result = d.text;
+  } else if (ev.type === "task.end") {
+    const d = ev.data as { status?: TaskStatus; reason?: string; answer?: string };
+    status = d.status ?? status;
+    endReason = d.reason ?? endReason;
+    if (d.answer) result = d.answer;
+    endedAt = ev.ts;
   }
 
+  if (
+    status === task.status &&
+    endReason === prevEndReason &&
+    result === prevResult &&
+    endedAt === task.ended_at &&
+    turn === prevTurn
+  ) {
+    return task;
+  }
   return { ...task, status, end_reason: endReason, result, ended_at: endedAt, turn };
+}
+
+/** 从事件流全量重算任务状态（乱序补发或初始化回放用） */
+export function taskFromEvents(task: Task, events: EventEnvelope[]): Task {
+  let cur = task;
+  for (const ev of events) {
+    cur = applyEventToTask(cur, ev);
+  }
+  return cur;
 }
 
 /** 从事件派生一条 assistant 消息（final_answer 落一条就够，不逐条转） */
@@ -403,6 +491,23 @@ export function reducer(state: LoomStore, action: LoomAction): LoomStore {
 
     case "SET_MODEL":
       return { ...state, model: action.model };
+
+    case "SET_LLM": {
+      const llm = action.llm;
+      // 配置换了（或换了供应商）→ 之前选的模型可能已经不在候选里了。
+      // 不清理的话，输入框右下角会显示一个"服务器根本不认识"的模型名。
+      const stillValid = !!llm && (
+        !state.taskModel || (llm.preset_models ?? []).includes(state.taskModel)
+      );
+      return {
+        ...state,
+        llm,
+        taskModel: stillValid ? state.taskModel : "",
+      };
+    }
+
+    case "SET_TASK_MODEL":
+      return { ...state, taskModel: action.model };
 
     case "CREATE_SESSION": {
       const s = action.session;
@@ -501,13 +606,16 @@ export function reducer(state: LoomStore, action: LoomAction): LoomStore {
       if (!task) return state;
 
       const prev = state.events[ev.task_id] ?? [];
+      const isTailAppend = prev.length === 0 || ev.seq > prev[prev.length - 1].seq;
       const merged = mergeEvents(prev, [ev]);
       if (merged === prev) return state; // 重复事件
 
+      // 尾部单调追加走 O(1) 增量状态更新；乱序插入才从头重放保证最终状态一致
+      const nextTask = isTailAppend ? applyEventToTask(task, ev) : taskFromEvents(task, merged);
       const next: LoomStore = {
         ...state,
         events: { ...state.events, [ev.task_id]: merged },
-        tasks: { ...state.tasks, [ev.task_id]: taskFromEvents(task, merged) },
+        tasks: nextTask === task ? state.tasks : { ...state.tasks, [ev.task_id]: nextTask },
         sessions: touchSession(state.sessions, task.session_id, ev.ts),
       };
 
@@ -815,14 +923,13 @@ export function useActiveUsage(): TokenUsage | null {
   }, [events]);
 }
 
-/** 当前任务的事件（正序） */
+const EMPTY_EVENTS: EventEnvelope[] = [];
+
+/** 当前任务的事件（正序；store 内已按 seq 严格有序维护） */
 export function useActiveEvents(): EventEnvelope[] {
   const { state } = useLoom();
   const id = state.activeTaskId;
-  return useMemo(() => {
-    if (!id) return [];
-    return [...(state.events[id] ?? [])].sort((a, b) => a.seq - b.seq);
-  }, [state.events, id]);
+  return (id ? state.events[id] : undefined) ?? EMPTY_EVENTS;
 }
 
 /** 当前会话的任务列表（正序） */

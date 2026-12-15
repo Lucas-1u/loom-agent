@@ -119,20 +119,21 @@ class ToolRegistry:
                 sub.register(self._tools[n], group="filtered")
         return sub
 
-    def without(self, name: str) -> "ToolRegistry":
+    def without(self, *names: str) -> "ToolRegistry":
         """
-        派生一份「剔除单个工具」的注册表，**保留原分组与工具实例**。
+        派生一份「剔除指定工具」的注册表，**保留原分组与工具实例**。
 
-        ★ 用途：任务级能力开关（如联网搜索关闭时剔除 web_search）。
+        ★ 用途：任务级能力开关（如联网搜索关闭时剔除 web_search，或主模型视觉开关剔除视图工具）。
           与 `filter()` 的区别：filter 会把幸存工具全塞进 group="filtered"，
           丢掉 readonly/mutating/exec 这些语义；这里原样保留。
         ★ 不修改自身：返回新实例，主注册表不受影响（多任务并发共用一份注册表，
           就地删工具会让开关失效）。
         """
+        drop = set(names)
         sub = ToolRegistry()
-        for group, names in self._groups.items():
-            for n in names:
-                if n == name:
+        for group, group_names in self._groups.items():
+            for n in group_names:
+                if n in drop:
                     continue
                 tool = self._tools.get(n)
                 if tool is not None:
@@ -254,19 +255,20 @@ def build_default_registry(
     # ★ Computer-Use 方案2：本地截屏（纯观察，默认常开）
     from .readonly.capture_screen import make as make_capture
     reg.register(make_capture(), group="readonly")
+    # ★ 思考 + 多模态统一：只读加载工作区图片进主模型上下文
+    from .readonly.view_image import make as make_view_image
+    reg.register(make_view_image(), group="readonly")
     # ★ ask_user：Agent 主动向用户提问（通用能力，read-only 也能用）
     from .readonly.ask_user import make as make_ask
     reg.register(make_ask(), group="readonly")
-    # ★ Computer-Use 方案2：视觉问答读图（不配置视觉模型就不注册，
-    #   工具清单与之前完全一致）
-    if vision is not None and getattr(vision, "usable", False):
+    # ★ Computer-Use 方案2：视觉问答读图 / 桌面定位（支持动态回调复用主模型，
+    #   或显式独立 LOOM_VISION_MODEL 配置；未配置时不注册）
+    vision_ready = vision is not None and (callable(vision) or getattr(vision, "usable", False))
+    if vision_ready:
         from .readonly.vision_query import make as make_vision
         make_v = make_vision(vision)
         if make_v is not None:
             reg.register(make_v, group="readonly")
-    # ★ Computer-Use 方案2：桌面定位（视觉模型找坐标，纯只读；
-    #   视觉未配置时不注册。
-    if vision is not None and getattr(vision, "usable", False):
         from .computer.locate import make as make_locate
         make_l = make_locate(vision)
         if make_l is not None:

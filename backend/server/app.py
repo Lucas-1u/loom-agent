@@ -22,6 +22,7 @@ FastAPI 应用
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import time
@@ -31,17 +32,25 @@ from typing import Any, AsyncIterator
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from ..config import LOOM_PHASE, LOOM_VERSION
 from .archive import EventArchive
 from .hub import EventHub
+from .llm_settings import LlmSettingsError
 from .scheduler import TaskScheduler
 from .store import StoreError, TaskStore
 
 log = logging.getLogger("loom.server.app")
 
 SSE_KEEPALIVE_S = 15.0
+
+# ★ 显式全匹配锚定本机/Tauri Origin（P2 §4.3）：防局部正则匹配回归（如 localhost.evil.com）
+LOCAL_ORIGIN_REGEX = (
+    r"^(https?://(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?"
+    r"|tauri://localhost)$"
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -74,6 +83,9 @@ class CreateTaskBody(BaseModel):
     # 对比表 #21：联网搜索开关。True = 该任务允许 Agent 调用 web_search 工具；
     # False（默认）= 注册表里不注册 web_search，模型看不到、也调不到（服务端真强制）。
     web_search: bool = False
+    # ★ 2026-12-13：本任务用哪个模型。空 = 用当前全局配置（/api/settings/llm 或 .env）。
+    #   非空 = 前端在输入框右下角选的那个模型，会顶到该供应商候选列表第一位。
+    model: str = ""
 
 
 class BranchTaskBody(BaseModel):
@@ -91,6 +103,8 @@ class BranchTaskBody(BaseModel):
     web_search: bool = False
     # P3：是否调模型总结被放弃的路径。false = 更快，但不带经验过去
     with_summary: bool = True
+    # ★ 2026-12-13：空 = 沿用源任务的模型
+    model: str = ""
 
 
 class DeleteSessionBody(BaseModel):
@@ -108,6 +122,24 @@ class ApprovalBody(BaseModel):
     task_id: str
     decision: str = Field(pattern="^(approved|rejected)$")
     reason: str = ""
+
+
+class LlmSettingsBody(BaseModel):
+    """`PUT /api/settings/llm` 的请求体。
+
+    ★ 必须定义在模块层：`from __future__ import annotations` 会把函数内的
+      注解变成字符串，FastAPI 拿不到真实类型，就会把 body 当成查询参数，
+      前端收到的会是 422 "query.body required"。
+    """
+
+    provider: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    # 单独一个开关而不是"传空字符串清空"：前端密码框里空值 = 没改，
+    # 否则每次只改模型都会把 key 抹掉。
+    clear_api_key: bool = False
+    main_vision: bool | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -172,12 +204,19 @@ def create_app(
     archive: EventArchive | None = None,
     retention_days: int = 0,
     history: Any = None,
+    llm_settings: Any = None,
+    api_token: str = "",
 ) -> FastAPI:
     """
     ★ `archive` / `retention_days`（对比表 #49）：
       传了就把事件流落盘能力接上 —— lifespan 里启动后台刷盘、退出前 flush；
       `/api/tasks/{id}/events` 改成"内存优先、磁盘兜底"。
       传 None 时行为完全回到改造前（自检里就有这么用的用例）。
+
+    ★ `llm_settings`（2026-12-13）：
+      传了 = 支持在界面上改「供应商 / base_url / API Key / 模型」，
+      `/api/settings/llm` 可用、health 报的是**当前**配置；
+      传 None = 只读 `.env`，`/api/settings/llm` 明确返回 501。
     """
     # 保留期在闭包里先落成局部值：下面的 prune 接口参数会遮蔽同名变量
     default_retention = int(retention_days or 0)
@@ -213,12 +252,30 @@ def create_app(
     # ★ 这为什么没放宽安全边界：浏览器里网页**无法伪造** Origin 头，
     #   恶意站点仍然是 `https://evil.com` → 照旧被拒。能发出 `tauri.localhost`
     #   的只有本机的 Tauri 应用，而本机进程本来就能直连 127.0.0.1:8765。
+    # ---- 本机访问令牌校验（P2 §4.3）-------------------------------------
+    # ★ 必须**先于** CORSMiddleware 注册（Starlette 后注册的在最外层）：
+    #   这样 401 响应对合法本机 Origin 依然携带 Access-Control-Allow-Origin，
+    #   前端能收到明确的 401 而不是被浏览器拦截成无详情的网络错误。
+    expected_token = (api_token or "").strip()
+    if expected_token:
+        @app.middleware("http")
+        async def _require_api_token(request: Request, call_next):  # noqa: ANN001
+            if request.method == "OPTIONS" or not request.url.path.startswith("/api/"):
+                return await call_next(request)
+            auth = request.headers.get("authorization") or ""
+            provided = ""
+            if len(auth) >= 7 and auth[:7].lower() == "bearer ":
+                provided = auth[7:].strip()
+            if not provided or not hmac.compare_digest(provided, expected_token):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "未授权：缺少或无效的本机访问令牌"},
+                )
+            return await call_next(request)
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origin_regex=(
-            r"(https?://(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?)"
-            r"|(tauri://localhost)"
-        ),
+        allow_origin_regex=LOCAL_ORIGIN_REGEX,
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=["*"],
@@ -231,6 +288,16 @@ def create_app(
     # ===================================================================== #
     # 健康检查
     # ===================================================================== #
+    def _llm_now() -> dict[str, Any]:
+        """当前生效的模型配置（永不包含 API Key 明文）。"""
+        if llm_settings is None:
+            return {}
+        try:
+            return llm_settings.describe()
+        except Exception:  # noqa: BLE001 —— health 不能因为读配置失败而整体挂掉
+            log.exception("读取当前模型配置失败")
+            return {}
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         """
@@ -240,11 +307,14 @@ def create_app(
         """
         return {
             "ok": True,
-            "version": "0.1.0",
-            # 开发阶段标识（M3 收尾时校准；前端不用它做分支判断）
-            "phase": "M3",
-            "provider": provider,
-            "model": model,
+            "version": LOOM_VERSION,
+            # 开发阶段标识（与 backend/config.py 同源；前端仅作展示，不做分支判断）
+            "phase": LOOM_PHASE,
+            # ★ 2026-12-13：界面上能改模型了，health 必须报**此刻**的配置，
+            #   否则前端一刷新就退回 .env 里的旧模型，看起来像"设置没保存"。
+            "provider": (_llm_now().get("provider") or provider),
+            "model": (_llm_now().get("model") or model),
+            "main_vision": bool(_llm_now().get("main_vision", False)),
             "time": time.time(),
             "scheduler": scheduler.stats(),
             "hub": hub.stats(),
@@ -274,6 +344,57 @@ def create_app(
                 "count": await store.projections_count(),
             },
         }
+
+    # ===================================================================== #
+    # 模型配置（2026-12-13）
+    #
+    # 为什么放在服务端而不是前端 localStorage：
+    #   API Key 是要真正拿去发请求的，只有后端拿着才有用；而且前端永远拿不到
+    #   明文（只回 api_key_set 布尔）—— 把 key 存浏览器里既没用又更容易漏。
+    #   代价是配置随进程走：重启回到 .env。这对"把 Loom 发给别人、让他们填
+    #   自己的 key"正好够用，也不需要往磁盘写密钥。
+    # ===================================================================== #
+    @app.get("/api/settings/llm")
+    async def get_llm_settings() -> dict[str, Any]:
+        """当前模型配置 + 可选供应商目录（含各自预设模型列表）。"""
+        if llm_settings is None:
+            raise HTTPException(501, "本服务未启用运行时模型配置（只读 .env）")
+        return llm_settings.public()
+
+    @app.put("/api/settings/llm")
+    async def update_llm_settings(body: LlmSettingsBody) -> dict[str, Any]:
+        """
+        改供应商 / base_url / key / 模型。
+
+        ★ 立刻生效：下一次 `createTask` 建 adapter 时就会用新配置
+          （scheduler._adapter_for），不用重启服务。
+        ★ 正在跑的任务不受影响：它们的 adapter 在启动时已经拿到手了，
+          中途换 key 不应该让一个跑了半小时的任务半路换脑子。
+        """
+        if llm_settings is None:
+            raise HTTPException(501, "本服务未启用运行时模型配置（只读 .env）")
+        try:
+            llm_settings.update(
+                provider=body.provider,
+                base_url=body.base_url,
+                api_key=body.api_key,
+                model=body.model,
+                clear_api_key=body.clear_api_key,
+                main_vision=body.main_vision,
+            )
+        except LlmSettingsError as exc:
+            # 400 + 结构化 detail：前端要把"哪个字段错了"标在对应输入框上，
+            # 不能只弹一句"保存失败"。
+            raise HTTPException(400, detail=exc.to_dict()) from exc
+        return llm_settings.public()
+
+    @app.post("/api/settings/llm/reset")
+    async def reset_llm_settings() -> dict[str, Any]:
+        """恢复成启动时 `.env` 里的那份配置。"""
+        if llm_settings is None:
+            raise HTTPException(501, "本服务未启用运行时模型配置（只读 .env）")
+        llm_settings.reset()
+        return llm_settings.public()
 
     # ===================================================================== #
     # Session
@@ -502,6 +623,7 @@ def create_app(
             forbidden_paths=body.forbidden_paths or None,
             mode=body.mode,
             web_search=body.web_search,
+            model=body.model,
         )
         return snap
 
@@ -530,6 +652,7 @@ def create_app(
                 forbidden_paths=body.forbidden_paths or None,
                 mode=body.mode,
                 web_search=body.web_search,
+                model=body.model,
                 with_summary=body.with_summary,
             )
         except Exception as exc:  # SchedulerError / StoreError 都要变成 4xx

@@ -7,6 +7,7 @@ import { BranchBar } from "./components/BranchBar";
 import { TaskComposer } from "./components/TaskComposer";
 import { WorkspaceSelector } from "./components/WorkspaceSelector";
 import { BackendBanner } from "./components/BackendBanner";
+import { ModelSettingsPanel } from "./components/ModelSettingsPanel";
 import {
   saveSessionMode,
   saveWebSearch,
@@ -45,6 +46,8 @@ export default function App() {
   const tasks = useActiveTasks();
 
   const [banner, setBanner] = useState<string>("");
+  /** 模型配置面板是否打开（右上角齿轮 / 「填 Key」快捷入口） */
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   // ------------------------------------------------------------------ //
   // 派生
@@ -95,6 +98,17 @@ export default function App() {
       // 对比表 #21：后端没配搜索密钥就禁用开关（避免"勾了但搜不到"）
       if (h.web_search) {
         dispatch({ type: "SET_WEB_SEARCH_READY", ready: h.web_search.available });
+      }
+      // 模型配置（供应商 / 候选模型 / key 是否已填）。
+      // ★ 单独一次请求 + 单独 catch：老后端没有这个路由（404）时，
+      //   不能让整个 boot 挂掉 —— 否则界面会退回"后端未启动"，
+      //   而实际上服务是好的。拿不到就当作"不支持运行时切换"。
+      try {
+        const llm = await api.getLlmSettings();
+        dispatch({ type: "SET_LLM", llm });
+        if (llm.model) dispatch({ type: "SET_MODEL", model: llm.model });
+      } catch {
+        dispatch({ type: "SET_LLM", llm: null });
       }
 
       const sessions = await api.listSessions();
@@ -434,6 +448,9 @@ export default function App() {
             // ★ 后端没配密钥时即便本地勾着也按 false 发（开关 UI 已禁用，
             //   这里再兜一层，防止 localStorage 里的旧值造成"以为能搜"）
             web_search: state.webSearch && state.webSearchReady,
+            // 输入框右下角选的模型（空 = 后端当前配置的默认模型）。
+            // ★ 后端会按这个模型建 adapter —— 这是真的切换，不是只改显示。
+            model: state.taskModel || undefined,
           },
           idemKey,
         );
@@ -520,7 +537,8 @@ export default function App() {
         viewMode={state.viewMode}
         onViewChange={handleViewChange}
         model={state.model || (state.mode === "real" ? "—" : "演示")}
-        onModelChange={(m) => dispatch({ type: "SET_MODEL", model: m })}
+        llm={state.llm}
+        onOpenSettings={() => setSettingsOpen(true)}
         connection={state.connection}
         demo={state.mode === "demo"}
         sessionMode={state.sessionMode}
@@ -618,6 +636,10 @@ export default function App() {
           webSearch={state.webSearch}
           onWebSearchChange={handleWebSearchChange}
           webSearchReady={state.webSearchReady}
+          taskModel={state.taskModel}
+          onTaskModelChange={(m) => dispatch({ type: "SET_TASK_MODEL", model: m })}
+          llm={state.llm}
+          onOpenSettings={() => setSettingsOpen(true)}
           hint={
             state.mode === "demo"
               ? "演示模式 · 不会调用 Agent"
@@ -627,6 +649,17 @@ export default function App() {
           }
         />
       </div>
+
+      {settingsOpen && (
+        <ModelSettingsPanel
+          onClose={() => setSettingsOpen(false)}
+          onSaved={(llm) => {
+            dispatch({ type: "SET_LLM", llm });
+            // 换了模型 → 右上角显示的那份也要跟着变，否则会显示旧模型
+            if (llm.model) dispatch({ type: "SET_MODEL", model: llm.model });
+          }}
+        />
+      )}
     </div>
   );
 }

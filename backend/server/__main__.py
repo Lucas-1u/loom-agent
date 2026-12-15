@@ -35,6 +35,7 @@ from ..tools.registry import build_default_registry
 from .app import create_app
 from .archive import EventArchive
 from .hub import EventHub
+from .llm_settings import LlmSettingsManager
 from .scheduler import TaskScheduler
 from .store import StoreError, TaskStore
 
@@ -180,6 +181,11 @@ async def amain(args: argparse.Namespace) -> int:
     # ★ M5：子任务派生器。先建注册表（子任务**复用同一套工具**），再装配 spawner，
     #   最后把 spawn_subtask 注册进去 —— 这样父子任务共用 Policy/审批/闸门，不存在旁路。
     adapter = OpenAICompatAdapter.from_config(cfg.model)
+    # ★ 2026-12-13：运行时可改的模型配置。默认值来自 .env，界面（右上角
+    #   「模型配置」）可以随时改；改完不用重启 —— scheduler 每个任务启动时
+    #   通过 _adapter_for 取当前配置建 adapter。
+    #   放在这里建：必须早于 scheduler / spawner 的装配。
+    llm_settings = LlmSettingsManager(cfg.model, main_vision=cfg.budgets.main_vision)
     agent_cfg = AgentConfig.from_budget_config(cfg.budgets, rag_auto=cfg.rag.auto_prefetch)
     # ★ Checkpoint 策略必须挂到 AgentConfig 上：TaskRuntime 读的是 config.checkpoint，
     #   以前没人赋值 → 服务端 checkpoint 从未落盘，恢复也就无从谈起。
@@ -214,14 +220,22 @@ async def amain(args: argparse.Namespace) -> int:
     except ValueError:
         workflow_parallel = 3
 
-    # ★ Computer-Use 方案2：视觉模型通道（不配置 LOOM_VISION_MODEL 时 vision=None，
-    #   vision_look 工具不注册，工具清单与以前完全一致）。
+    # ★ 思考 + 多模态统一（2026-12-15）：
+    #   若未单独指定 LOOM_VISION_MODEL，则默认复用当前生效的主模型（经 llm_settings 动态解析）。
+    #   配置了 LOOM_VISION_MODEL 且有对应 key 时仍保持独立视觉模型覆盖（向后兼容）。
     from ..models.vision import VisionConfig as _VisionConfig
-    vision_cfg = _VisionConfig.from_env()
-    if vision_cfg.usable:
-        log.info("视觉模型已配置：%s（vision_look 工具已注册）", vision_cfg.model)
+    explicit_vision_cfg = _VisionConfig.from_env()
+    explicit_override = explicit_vision_cfg if explicit_vision_cfg.usable else None
+    vision_provider = lambda: llm_settings.get_vision_config(explicit_override=explicit_override)
+    if explicit_override is not None:
+        log.info("独立视觉模型已配置：%s（显式覆盖主模型视觉）", explicit_override.model)
+    elif llm_settings.current.main_vision:
+        log.info(
+            "思考与多模态已统一：主模型 %s/%s 直接处理视觉输入（desktop_locate 复用同一模型）",
+            llm_settings.current.provider, llm_settings.current.model,
+        )
     else:
-        log.info("视觉模型未配置（LOOM_VISION_MODEL 为空）—— vision_look 不注册")
+        log.info("主模型视觉未启用（LOOM_MAIN_VISION=0 且未配置 LOOM_VISION_MODEL）—— 可在右上角模型配置中开启")
 
     # ★ 对比表 #21：联网搜索（DeepSeek Search API）。
     #   复用 DEEPSEEK_API_KEY；未配 key 或 LOOM_WEB_SEARCH=0 时不注册 web_search，
@@ -248,13 +262,14 @@ async def amain(args: argparse.Namespace) -> int:
         history=history,
         workflow=workflow_store, workflow_allow_local=workflow_allow_local,
         workflow_parallel=workflow_parallel,
-        vision=vision_cfg if vision_cfg.usable else None,
+        vision=vision_provider,
         search=search_cfg if search_ready else None,
         skills=cfg.skills.enabled,
     )
 
     from ..agent.subtask import SubtaskSpawner
     from ..tools.mutating.spawn_subtask import make as make_spawn
+    from ..tools.mutating.spawn_parallel import make as make_spawn_parallel
 
     spawner = SubtaskSpawner(
         store=store, hub=hub, adapter=adapter, registry=registry, config=agent_cfg,
@@ -265,8 +280,11 @@ async def amain(args: argparse.Namespace) -> int:
         child_max_tool_calls=cfg.multiagent.child_max_tool_calls,
         approval_timeout_s=cfg.multiagent.approval_timeout_s,
         timeout_s=cfg.multiagent.timeout_s,
+        adapter_factory=lambda model="": llm_settings.get_adapter(model),
+        main_vision_provider=lambda: bool(llm_settings.current.main_vision),
     )
     registry.register(make_spawn(spawner), group="subagent")
+    registry.register(make_spawn_parallel(spawner), group="subagent")
 
     # ★ 步骤 7：read-only 会话模式的工具子集。
     #   用 readonly_view() 派生（复用同一批工具实例），不是重新 build —
@@ -282,6 +300,11 @@ async def amain(args: argparse.Namespace) -> int:
         names=[n for n in registry.names if "desktop" not in n],
     )
 
+    spawner.registry_factory = lambda mode="": (
+        readonly_registry if mode == "read-only"
+        else (registry if mode == "desktop" else no_desktop_registry)
+    )
+
     scheduler = TaskScheduler(
         store=store,
         hub=hub,
@@ -293,6 +316,8 @@ async def amain(args: argparse.Namespace) -> int:
         spawner=spawner,
         readonly_registry=readonly_registry,
         no_desktop_registry=no_desktop_registry,
+        llm_settings=llm_settings,
+        has_explicit_vision=explicit_override is not None,
     )
 
     # ---- ③b 中断任务恢复（Checkpoint，2026-11-11）----------------------
@@ -325,14 +350,21 @@ async def amain(args: argparse.Namespace) -> int:
             print(f"[清理] 事件保留 {cfg.events.retention_days} 天，"
                   f"删掉 {pruned_events} 条过期事件")
 
-    # ---- ③d 会话投影全量重建（#51）-------------------------------------
+    # ---- ③d 会话投影增量对账（#51 / P1 §3.3）-----------------------------
     #   投影是派生的查询表（从 task_events 推导），不是事实档案。
-    #   启动时重建一次，保证投影表与事件流一致 —— 上次运行可能因为
-    #   进程被杀、投影维护失败等原因留下滞后的投影行。
+    #   启动时按事件计数/末时间戳/终态增量对账：仅重放缺失、滞后或未终态任务，
+    #   避免历史任务累计后每次冷启动都全量反序列化事件流。
     try:
-        proj_count = await store.rebuild_projections()
-        if proj_count:
-            print(f"[投影] 全量重建 {proj_count} 个任务的投影行（#51）")
+        proj_res = await store.reconcile_projections()
+        if proj_res.get("full") and proj_res.get("rebuilt"):
+            print(f"[投影] Schema 升级后全量重建 {proj_res['rebuilt']} 个任务的投影行（#51）")
+        elif proj_res.get("rebuilt"):
+            print(
+                f"[投影] 增量对账重建 {proj_res['rebuilt']} 个任务，"
+                f"跳过 {proj_res['skipped']} 个已一致任务（#51）"
+            )
+        elif proj_res.get("checked"):
+            print(f"[投影] 增量对账通过：{proj_res['skipped']} 个任务均已一致（#51）")
     except Exception as exc:  # noqa: BLE001 —— 投影重建失败不该拦住启动
         print(f"[!] 投影重建失败（不影响启动，可手动重建）：{type(exc).__name__}: {exc}")
 
@@ -371,6 +403,7 @@ async def amain(args: argparse.Namespace) -> int:
         scheduler=scheduler,
         provider=cfg.model.provider,
         model=cfg.model.model,
+        llm_settings=llm_settings,
         sandbox=sandbox,
         rag=rag_info,
         mcp=mcp_info,
@@ -389,12 +422,14 @@ async def amain(args: argparse.Namespace) -> int:
         # 对比表 #25：会话历史查询（/api/history、/api/tasks/{id}/replay）
         history=history,
         retention_days=cfg.events.retention_days if archive.enabled else 0,
+        api_token=cfg.server.api_token,
     )
 
     print("=" * 62)
     print("  Loom Agent Server")
     print("=" * 62)
     print(f"  地址      http://{host}:{port}")
+    print(f"  访问令牌  {'已启用（Bearer Token）' if (cfg.server.api_token or '').strip() else '未启用（本机开发模式）'}")
     print(f"  模型      {cfg.model.provider} / {cfg.model.model}")
     print(f"  编排器    {cfg.budgets.orchestrator}")
     print(f"  数据库    {db_path}")

@@ -261,6 +261,8 @@ class ToolContext:
     session_mode: str = "workspace-write"
     # M5：子任务派生器（由服务端装配注入；为 None 表示当前不允许派生子任务）
     spawner: Any = None
+    # 父任务当前生效的工具注册表（已按权限模式与开关过滤，子任务继承用）
+    registry: Any = None
     # M6：事件总线（工作流这类"多步并行"的工具需要自己发进度事件）
     bus: Any = None
     # ask_user：用户输入挂起-恢复管理器（AgentCore 创建并注入；ask_user 工具用它挂起等用户回答）

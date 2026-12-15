@@ -11,9 +11,13 @@ Loom Agent v0.1 · 配置
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+
+log = logging.getLogger("loom.config")
 
 # --------------------------------------------------------------------------- #
 # 路径
@@ -23,6 +27,10 @@ BACKEND_DIR = Path(__file__).resolve().parent
 LOOM_DIR = BACKEND_DIR.parent
 PROJECT_ROOT = LOOM_DIR.parent
 DOCS_DIR = PROJECT_ROOT / "docs"
+
+# 版本与开发阶段元信息（/api/health 统一读取，避免路由层硬编码漂移）
+LOOM_VERSION = "0.1.0"
+LOOM_PHASE = "M6+"
 
 
 def load_dotenv_if_present() -> None:
@@ -76,12 +84,16 @@ class ServerConfig:
 
     host: str = "127.0.0.1"   # ★ 绝不改成 0.0.0.0 —— 这是本机 Agent，不该对外暴露
     port: int = 8765
+    # 可选本机访问令牌（P2 §4.3）：桌面端启动时由 Tauri 注入一次性随机值；
+    # 本地开发默认留空（兼容现有 dev 模式与测试）。
+    api_token: str = ""
 
     @classmethod
     def from_env(cls) -> "ServerConfig":
         return cls(
             host=_env("LOOM_HOST", "127.0.0.1"),
             port=_env_int("LOOM_PORT", 8765),
+            api_token=_env("LOOM_API_TOKEN", ""),
         )
 
 
@@ -109,26 +121,28 @@ class ModelConfig:
     temperature: float = 0.2      # Agent 任务要稳定，低温
     timeout_s: float = 35.0       # 百炼 strict JSON 实测 14.6s，留足余量
     max_retries: int = 2
+    # ★ 2026-12-13：本进程启动时的默认值快照（只读）。
+    #   前端可以通过 /api/settings/llm 覆盖 provider/base_url/api_key/model，
+    #   覆盖存内存、不写 .env；「恢复默认」时回落到这里。
+    #   runtime.py 用它实现「覆盖 → 新建 adapter」和「撤销覆盖 → 回到原值」。
+    default_provider: str = ""
+    default_base_url: str = ""
+    default_api_key: str = ""
+    default_model: str = ""
+    default_models: list[str] = field(default_factory=list)
 
     # ---- 供应商预设 --------------------------------------------------------
+    # ★ 只有一份真相：MODEL_PRESETS（文件下方，前端面板也从它读）。
+    #   这里只做形状转换，不再各抄一份 —— 抄两份的下场是补了预设、
+    #   from_env 却不认，静默回落成 bailian。
     PRESETS: dict[str, dict[str, str]] = field(
         default_factory=lambda: {
-            "bailian": {
-                "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                "model": "qwen3.7-plus",
-                "key_env": "BAILIAN_API_KEY",
-            },
-            "deepseek": {
-                "base_url": "https://api.deepseek.com/v1",
-                "model": "deepseek-chat",
-                "key_env": "DEEPSEEK_API_KEY",
-            },
-            # 讯飞 MaaS（2026-10-26 切换）：/v2/chat/completions 是标准 OpenAI 形状
-            "xfyun": {
-                "base_url": "https://maas-api.cn-huabei-1.xf-yun.com/v2",
-                "model": "spark-x2.6",
-                "key_env": "XFYUN_API_KEY",
-            },
+            pid: {
+                "base_url": spec["base_url"],
+                "model": spec["model"],
+                "key_env": spec["key_env"],
+            }
+            for pid, spec in MODEL_PRESETS.items()
         },
         repr=False,
     )
@@ -136,25 +150,21 @@ class ModelConfig:
     @classmethod
     def from_env(cls, provider: str = "") -> "ModelConfig":
         llm = cls()
+        # ★ 只从 MODEL_PRESETS 派生，不另抄一份
         presets = {
-            "bailian": (
-                "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                "qwen3.7-plus",
-                "BAILIAN_API_KEY",
-            ),
-            "deepseek": (
-                "https://api.deepseek.com/v1",
-                "deepseek-chat",
-                "DEEPSEEK_API_KEY",
-            ),
-            "xfyun": (
-                "https://maas-api.cn-huabei-1.xf-yun.com/v2",
-                "spark-x2.6",
-                "XFYUN_API_KEY",
-            ),
+            pid: (spec["base_url"], spec["model"], spec["key_env"])
+            for pid, spec in MODEL_PRESETS.items()
         }
         prov = (provider or _env("LOOM_DEFAULT_MODEL", "bailian")).lower()
+        # ★ 静默回落是陷阱：以前写错供应商名会被悄悄换成 bailian，
+        #   表现为"我明明配了 magpie，怎么还在打百炼"。改成出声但继续启动 ——
+        #   前端右上角的配置面板就是用来纠正这件事的。
         if prov not in presets:
+            log.warning(
+                "未知的模型供应商「%s」（可选：%s），已回落到 bailian；"
+                "可在界面右上角「模型配置」里改正。",
+                prov, " / ".join(presets),
+            )
             prov = "bailian"
         base_url, model, key_env = presets[prov]
         primary = _env("LOOM_MODEL", model)
@@ -162,23 +172,165 @@ class ModelConfig:
         raw = _env("LOOM_MODELS", "")
         models = [m.strip() for m in raw.replace(",", " ").split() if m.strip()]
         if not models:
-            models = [primary]
+            models = [primary] if primary else []
         elif primary and primary not in models:
             models = [primary] + models
-        return cls(
+        # magpie 网关不校验 key，但 OpenAI SDK 不接受空 api_key —— 给占位值
+        api_key = _env(key_env, "")
+        if not api_key and prov == "magpie":
+            api_key = "loom-local"
+        cfg = cls(
             provider=prov,
-            model=models[0],
+            model=models[0] if models else primary,
             models=models,
             base_url=_env("LOOM_BASE_URL", base_url),
-            api_key=_env(key_env, ""),
+            api_key=api_key,
             temperature=_env_float("LOOM_TEMPERATURE", 0.2),
             timeout_s=_env_float("LOOM_TIMEOUT", 35.0),
             max_retries=_env_int("LOOM_MAX_RETRIES", 2),
         )
+        # 默认值快照：前端「恢复默认」用它，不读 .env（可能已被前端覆盖）
+        cfg.default_provider = cfg.provider
+        cfg.default_base_url = cfg.base_url
+        cfg.default_api_key = cfg.api_key
+        cfg.default_model = cfg.model
+        cfg.default_models = list(cfg.models)
+        return cfg
 
     @property
     def configured(self) -> bool:
         return bool(self.api_key)
+
+
+@dataclass
+class RuntimeModelConfig:
+    """
+    运行时可覆盖的模型配置（2026-12-13）。
+
+    ★ 为什么要有它：
+      以前"换模型 / 换 key / 换供应商"只能改 .env 再重启后端 —— 而 Loom 会
+      被打包发给别人用，让对方去编辑 .env 是不现实的。所以：
+        · 界面上填的 provider / base_url / api_key / model 存**进程内存**，
+          立刻对**下一个任务**生效（正在跑的任务不受影响，它已经在用自己的 adapter）；
+        · 不写回 .env、不落盘 —— 这是用户临时填的凭据，不该留在磁盘上；
+        · 重启后回到 .env 的值（`ModelConfig.default_*` 快照）。
+
+    ★ `api_key` 永不回显：`public()` 只给 `api_key_set` 布尔值。
+    """
+
+    provider: str = ""
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+    # 预设里该供应商的候选模型（前端下拉的"推荐"来源，可手填覆盖）
+    preset_models: list[str] = field(default_factory=list)
+    # 主模型是否直接接收多模态图片（思考 + 视觉统一）
+    main_vision: bool = False
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.base_url) and bool(self.model)
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "base_url": self.base_url,
+            "model": self.model,
+            "api_key_set": bool(self.api_key),
+            "preset_models": list(self.preset_models),
+            "main_vision": bool(self.main_vision),
+        }
+
+
+# --------------------------------------------------------------------------- #
+# 供应商预设（前端「模型配置」面板的数据源）
+# --------------------------------------------------------------------------- #
+# ★ 唯一真相：预设只在这里定义一次，`ModelConfig.from_env` 也读它 ——
+#   两处各抄一份的下场就是「补了预设、from_env 却不认」，静默回落。
+#
+# 字段：
+#   label        界面显示名
+#   base_url     默认网关地址（magpie 是本机回环；custom 为空 = 由用户填）
+#   model        默认模型名
+#   key_env      该供应商的 .env 键名（界面上填的 key 覆盖它）
+#   models       推荐模型清单（前端下拉候选，可手填覆盖）
+#   key_optional true = 网关不校验 key（magpie / 自建 llama.cpp / ollama 之类）
+#   local        true = 指向本机回环（错误提示要说人话："先把网关开起来"）
+#   tip          一句话说明，直接显示在面板里
+MODEL_PRESETS: dict[str, dict[str, Any]] = {
+    "magpie": {
+        "label": "Magpie 本地网关",
+        "base_url": "http://127.0.0.1:3425/v1",
+        "model": "auto/deepseek-v4.1-flash",
+        "key_env": "MAGPIE_API_KEY",
+        "models": [
+            "auto/deepseek-v4.1-flash",
+            "auto/hy4flash-free",
+            "codex/gpt-6-luna",
+            "codex/gpt-5.6-luna",
+            # 两个 WorkBuddy 是两个独立供应商、同名的两路 DeepSeek：
+            #   workbuddy/    = WorkBuddy（腾讯 CodeBuddy 中国版, codebuddy.cn/copilot.tencent.com）
+            #   workbuddy-ai/ = WorkBuddy AI（国际版, workbuddy.ai/codebuddy.ai）
+            "workbuddy/deepseek-v4.1-flash",      # WorkBuddy（中国版）· DeepSeek
+            "workbuddy/hy4flash-free",            # WorkBuddy（中国版）· Hy4 免费
+            "workbuddy-ai/deepseek-v4.1-flash",   # WorkBuddy AI（国际版）· DeepSeek
+            "workbuddy-ai/hy4flash-free",         # WorkBuddy AI（国际版）· Hy4 免费
+        ],
+        "key_optional": True,
+        "local": True,
+        "main_vision": True,
+        "tip": "本机 Magpie 网关（OpenAI 兼容）。模型名带「供应方/」前缀：auto=智能路由，codex=Codex，workbuddy=WorkBuddy（中国版），workbuddy-ai=WorkBuddy AI（国际版）；key 可不填。",
+    },
+    "bailian": {
+        "label": "阿里百炼（通义千问）",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "model": "qwen3.7-plus",
+        "key_env": "BAILIAN_API_KEY",
+        "models": ["qwen3.7-plus", "qwen3.7-max", "qwen3-coder-plus"],
+        "key_optional": False,
+        "local": False,
+        "main_vision": False,
+        "tip": "DashScope OpenAI 兼容模式，需要百炼 API Key。",
+    },
+    "deepseek": {
+        "label": "DeepSeek 官方",
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "key_env": "DEEPSEEK_API_KEY",
+        "models": ["deepseek-chat", "deepseek-reasoner"],
+        "key_optional": False,
+        "local": False,
+        "main_vision": False,
+        "tip": "DeepSeek 官方 API，需要 DeepSeek API Key。",
+    },
+    "xfyun": {
+        "label": "讯飞 MaaS",
+        "base_url": "https://maas-api.cn-huabei-1.xf-yun.com/v2",
+        "model": "spark-x2.6",
+        "key_env": "XFYUN_API_KEY",
+        "models": ["spark-x2.6"],
+        "key_optional": False,
+        "local": False,
+        "main_vision": False,
+        "tip": "讯飞星火 MaaS，/v2/chat/completions 为标准 OpenAI 形状。",
+    },
+    "custom": {
+        "label": "自定义（OpenAI 兼容）",
+        "base_url": "",
+        "model": "",
+        "key_env": "LOOM_API_KEY",
+        "models": [],
+        "key_optional": False,
+        "local": False,
+        "main_vision": False,
+        "tip": "任意 OpenAI 兼容端点：填 base_url（到 /v1 为止）、模型名与 API Key。",
+    },
+}
+
+
+def model_preset_catalog() -> list[dict[str, Any]]:
+    """给前端的供应商清单（不含任何密钥，只有键名）。"""
+    return [{"id": pid, **spec} for pid, spec in MODEL_PRESETS.items()]
 
 
 # --------------------------------------------------------------------------- #
@@ -239,10 +391,18 @@ class BudgetConfig:
     # ★ 未知值必须报错，绝不静默切到别的引擎。
     orchestrator: str = "graph"
 
+    # ---- Fast-Path 与按需反思（P1 §3.1）--------------------------------
+    fast_path: bool = True
+    reflect_mode: str = "auto"         # auto（按需）| always（每轮）| never（关闭）
+    reflect_every_n_turns: int = 4
+
     @classmethod
     def from_env(cls) -> "BudgetConfig":
         return cls(
             orchestrator=validate_orchestrator(_env("LOOM_ORCHESTRATOR", "graph")),
+            fast_path=_env_int("LOOM_FAST_PATH", 1) != 0,
+            reflect_mode=validate_reflect_mode(_env("LOOM_REFLECT_MODE", "auto")),
+            reflect_every_n_turns=max(0, _env_int("LOOM_REFLECT_INTERVAL", 4)),
             compact_max_chars=_env_int("LOOM_COMPACT_CHARS", 60_000),
             compact_keep_turns=_env_int("LOOM_COMPACT_KEEP_TURNS", 3),
             compact_long_turn_chars=_env_int("LOOM_COMPACT_LONG_TURN", 20_000),
@@ -815,4 +975,17 @@ def validate_orchestrator(value: str) -> str:
         )
     # M2：graph 已实现。langgraph 未安装时在引擎构造处报可诊断错误
     #（不在这里拦 —— 配置合法性与可选依赖的可用性是两件事）。
+    return v
+
+
+REFLECT_MODES = {"auto", "always", "never"}
+
+
+def validate_reflect_mode(value: str) -> str:
+    """校验反思策略配置（auto=按需 | always=每轮 | never=关闭）。"""
+    v = (value or "").strip().lower()
+    if v not in REFLECT_MODES:
+        raise ValueError(
+            f"反思策略配置非法：{value!r}（合法值：{' | '.join(sorted(REFLECT_MODES))}）"
+        )
     return v

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { url, ENDPOINTS } from "../services/config";
+import { url, authHeaders, ENDPOINTS } from "../services/config";
 
 /**
  * 「会话统计」页面（对比表 #52）。
@@ -114,7 +114,9 @@ export function StatsPage() {
     let alive = true;
     setLoading(true);
     setErr("");
-    fetch(url(`${ENDPOINTS.stats}?days=${days}`))
+    fetch(url(`${ENDPOINTS.stats}?days=${days}`), {
+      headers: authHeaders(),
+    })
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json();

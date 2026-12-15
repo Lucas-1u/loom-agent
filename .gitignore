@@ -15,6 +15,8 @@ venv/
 
 # ---- Agent 运行时产物 ----
 .loom_backup/
+.loom_checkpoints/
+.loom_spill/
 *.loom.log
 
 # ---- 启动器状态 ----
@@ -28,6 +30,11 @@ sandbox/index/
 # M6：本地 embedding 模型（~90MB，不入库）
 sandbox/models/
 sandbox/live/
+sandbox/.loom_checkpoints/
+sandbox/chrome-shot-profile/
+sandbox/treeproject/
+sandbox/shot.mjs
+sandbox/seed_tree.py
 sandbox/*.bin
 sandbox/*.log
 # ACL 沙箱运行时状态（本机状态，不入库）
@@ -38,12 +45,21 @@ sandbox/acl_tmp/
 # ---- 内部文档（面向项目作者，含本机环境细节，不适合放进公开仓库）----
 README(to us).md
 
-# ---- 前端 / Node ----
+# ---- 前端 / Node / Rust ----
 node_modules/
 frontend/dist/
 frontend/src-tauri/target/
+src-tauri/target/
+src-tauri/build.log
 npm-debug.log*
 yarn-error.log*
+
+# ---- 本机验证日志与临时脚本 ----
+_ui_verify*.log*
+_vite_verify*.log*
+_cdp_*.js
+*.bak-*
+NVIDIA Corporation/
 
 # ---- 编辑器 / 系统 ----
 .vscode/

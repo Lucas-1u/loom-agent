@@ -134,6 +134,8 @@ class OpenAICompatAdapter(ModelAdapter):
         self.models: list[str] = [m for m in (models or []) if m] or [model]
         self.model = self.models[0]
         self._dead_models: set[str] = set()
+        # 记忆当前端点是否不支持 stream_options.include_usage，避免每轮白撞 400
+        self._stream_options_unsupported: bool = False
         self.base_url = base_url
         self._temperature = temperature
         self._timeout_s = timeout_s
@@ -234,6 +236,8 @@ class OpenAICompatAdapter(ModelAdapter):
         }
         if stream:
             payload["stream"] = True
+            if not self._stream_options_unsupported:
+                payload["stream_options"] = {"include_usage": True}
         if tools:
             payload["tools"] = [t.to_dict() for t in tools]
             payload["tool_choice"] = "auto"
@@ -278,33 +282,58 @@ class OpenAICompatAdapter(ModelAdapter):
         首次请求 → 若 400 且疑似参数问题 → 剥掉可疑参数重试一次。
 
         【老项目经验 2】的实现。可疑参数按「对兼容性最不友好」的顺序剥离：
-          response_format > max_tokens > temperature > tool_choice
+          stream_options > response_format > max_tokens > temperature > tool_choice
         """
         try:
             return await self._client.chat.completions.create(**payload)
         except Exception as first:  # noqa: BLE001
             text = str(first)
-            if "400" not in text and "invalid" not in text.lower():
+            low = text.lower()
+            if "400" not in text and "invalid" not in low:
                 raise
 
-            # ---- 讯飞 MaaS 的间歇性 400（code 10005 invalid request）----
-            # 同一载荷立刻重试一次：真参数错误会再失败并抛出，
-            # 供应商侧抖动则直接恢复（真实 E2E 里实现任务在第 10 轮被它打断）。
-            try:
-                return await self._client.chat.completions.create(**payload)
-            except Exception:  # noqa: BLE001 —— 重试也失败，走原有降级
-                pass
+            first_err = self._translate_exception(first)
+            is_rotate = self._should_rotate(first_err)
+
+            # ---- 1. 端点明确拒绝 stream_options / include_usage → 立即剥离并记忆 ----
+            if ("stream_options" in payload
+                    and not is_rotate
+                    and ("stream_options" in low or "include_usage" in low)):
+                stripped_so = dict(payload)
+                stripped_so.pop("stream_options", None)
+                try:
+                    resp = await self._client.chat.completions.create(**stripped_so)
+                    self._stream_options_unsupported = True
+                    log.warning("[%s] 端点不支持 stream_options，已自动剥离并关闭：%s",
+                                self.name, text[:200])
+                    return resp
+                except Exception:  # noqa: BLE001 —— 若仍有其他参数问题，继续走下方通用剥离
+                    pass
+            else:
+                # ---- 2. 讯飞 MaaS 的间歇性 400（code 10005 invalid request）----
+                # 同一载荷立刻重试一次：真参数错误会再失败并抛出，
+                # 供应商侧抖动则直接恢复（真实 E2E 里实现任务在第 10 轮被它打断）。
+                try:
+                    return await self._client.chat.completions.create(**payload)
+                except Exception:  # noqa: BLE001 —— 重试也失败，走原有降级
+                    pass
+
+            if is_rotate:
+                raise first
 
             stripped = dict(payload)
-            for key in ("response_format", "max_tokens", "temperature", "tool_choice"):
+            for key in ("stream_options", "response_format", "max_tokens", "temperature", "tool_choice"):
                 stripped.pop(key, None)
 
-            # 若被剥掉的是 tool_choice，保留 tools（工具能力比采样参数重要）
-            if not tools_present(stripped):
+            # 仅当真正剥掉了参数，且保留了 tools 或此次是流式请求剥除了 stream_options 时才重试
+            if stripped == payload or (not tools_present(stripped) and "stream_options" not in payload):
                 raise first
 
             log.warning("[%s] 首次请求 400，剥离可选参数后重试：%s", self.name, text[:200])
-            return await self._client.chat.completions.create(**stripped)
+            resp = await self._client.chat.completions.create(**stripped)
+            if "stream_options" in payload and not tools_present(stripped):
+                self._stream_options_unsupported = True
+            return resp
 
     # ---- 解析 --------------------------------------------------------------
     def _parse_response(self, resp: Any, duration_ms: int) -> ModelReply:
@@ -430,19 +459,29 @@ class OpenAICompatAdapter(ModelAdapter):
                 emitted.clear()
                 last_err = None
 
-            # ---- 建流（模型轮换逻辑不变）----
+            stream = None
+            retry_attempt = False
+
+            # ---- 建流（含 400 降级 + 模型轮换 + 可重试错误重连）----
             for model in self._candidates():
                 payload = self._build_payload(model, messages, tools, temperature, max_tokens, stream=True)
                 try:
-                    stream = await self._client.chat.completions.create(**payload)
+                    stream = await self._create_with_fallback(payload)
                     break
                 except Exception as exc:  # noqa: BLE001
                     err = self._translate_exception(exc)
-                    if not self._should_rotate(err):
-                        raise err from exc
-                    last_err = err
-                    self._mark_dead(model, err)
-                    continue
+                    if self._should_rotate(err):
+                        last_err = err
+                        self._mark_dead(model, err)
+                        continue
+                    if attempt == 0 and err.retryable and not emitted_any:
+                        log.warning("[%s] 流式建流第 1 次尝试失败（%s）→ 重试一次",
+                                    self.name, err.kind)
+                        retry_attempt = True
+                        break
+                    raise err from exc
+            if retry_attempt:
+                continue
             if stream is None:
                 raise last_err or ModelError(
                     "所有候选模型都不可用", kind="model_error", retryable=False,

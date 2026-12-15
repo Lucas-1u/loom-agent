@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { Session } from "../features/session/types";
 import { displayTitle } from "../features/session/selectors";
-import { ENDPOINTS, url } from "../services/config";
+import { ENDPOINTS, authHeaders, url } from "../services/config";
 
 /**
  * 删除会话的确认弹窗（两级删除）。
@@ -67,7 +67,9 @@ export function DeleteSessionDialog({
     let alive = true;
     setLoadErr("");
     setPreview(null);
-    fetch(url(`${ENDPOINTS.sessions}/${session.session_id}/delete-preview`))
+    fetch(url(`${ENDPOINTS.sessions}/${session.session_id}/delete-preview`), {
+      headers: authHeaders(),
+    })
       .then(async (r) => {
         const j = await r.json().catch(() => ({}));
         if (!r.ok) {
@@ -99,7 +101,7 @@ export function DeleteSessionDialog({
     try {
       const r = await fetch(url(`${ENDPOINTS.sessions}/${session.session_id}/delete`), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ with_artifacts: withArtifacts, confirm: confirm.trim() }),
       });
       const j = await r.json().catch(() => ({}));

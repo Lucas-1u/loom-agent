@@ -27,7 +27,7 @@ from typing import Any
 
 from ..base import ErrorKind, Tool, ToolContext, ToolResult, timed
 from ...agent.state import RiskLevel
-from ...models.vision import describe_image, VisionConfig, VisionError
+from ...models.vision import VisionConfig, VisionConfigSource, VisionError, describe_image, resolve_vision_config
 
 MAX_IMAGE_BYTES = 30 * 1024 * 1024   # 30MB：截图入模前的体积上限
 
@@ -73,8 +73,11 @@ class VisionLookTool(Tool):
     }
     risk = RiskLevel.READ
 
-    def __init__(self, config: VisionConfig) -> None:
+    def __init__(self, config: VisionConfigSource) -> None:
         self.config = config
+
+    def _resolve_config(self) -> VisionConfig:
+        return resolve_vision_config(self.config) or VisionConfig()
 
     def validate_args(self, args: dict[str, Any]) -> str:
         err = super().validate_args(args)
@@ -130,11 +133,11 @@ class VisionLookTool(Tool):
 
             prompt = str((args or {}).get("prompt") or "").strip()
             try:
-                reply = await describe_image(self.config, image_bytes, prompt, system=SYSTEM_PROMPT)
+                reply = await describe_image(self._resolve_config(), image_bytes, prompt, system=SYSTEM_PROMPT)
             except VisionError as exc:
                 return ToolResult.failure(
                     self.name, ErrorKind.EXECUTION_ERROR, str(exc),
-                    hint="视觉模型不可用：确认 LOOM_VISION_MODEL / BAILIAN_API_KEY 配置与额度。",
+                    hint="视觉模型不可用：请在「模型配置」开启主模型视觉，或确认 LOOM_VISION_MODEL / API Key 与额度。",
                 )
 
             size_kb = len(image_bytes) // 1024
@@ -151,8 +154,10 @@ class VisionLookTool(Tool):
             )
 
 
-def make(config: VisionConfig):
-    """工厂：usable 时返回工具；不可用返回 None（注册表不注册）。"""
-    if not config.usable:
+def make(config: VisionConfigSource):
+    """工厂：usable（或动态回调）时返回工具；静态不可用返回 None。"""
+    if callable(config):
+        return VisionLookTool(config)
+    if not getattr(config, "usable", False):
         return None
     return VisionLookTool(config)

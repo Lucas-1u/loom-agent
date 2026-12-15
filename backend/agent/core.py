@@ -79,18 +79,17 @@ from ..models.adapter import ImageRef, Message, ModelAdapter, ModelError, ToolCa
 from ..tools.base import ErrorKind, ToolContext, ToolResult
 from ..tools.path_safety import normalize_root
 from ..tools.registry import ToolRegistry, execute
+from . import audit_gate, rag_coordinator, read_cache
 from .approval import args_fingerprint  # noqa: F401  # 保留导出：历史代码/测试可能引用
 from .context import ContextBuilder, TurnBuilder, phase_hint
 from .policy import Policy, make_context
 from .compaction import ContextCompactor, ContextStats, measure
-from .rag.query import build_query
 from .history_log import (HistorySink, StoreHistorySink, dump_entries,
                           entries_to_messages, find_tool_call_gaps,
                           messages_to_entries)
-from .intent import (classify_intent, detect_risks, detect_scope_conflicts,
-                     extract_scoped_allowed, extract_scoped_forbidden, grade_evidence,
-                     has_write_demand, is_test_config_path)
-from .scope import diff_tree, hits as _scope_hits, norm_rel as _scope_norm, scan_tree, within_allowed
+from .intent import (classify_intent, detect_scope_conflicts,
+                     extract_scoped_allowed, extract_scoped_forbidden)
+from .scope import hits as _scope_hits, norm_rel as _scope_norm, scan_tree, within_allowed
 from .state import (
     Evidence,
     PlanStep,
@@ -117,12 +116,6 @@ _STEP_CHECKS = ("observation", "change", "command_ok")
 #   恢复只做一次：既然"零进展"这个事实没变，第二次恢复提示不会有新信息。
 _REFLECT_STREAK_RECOVER = 2
 _REFLECT_MAX_RECOVERIES = 1
-
-# 哪些意图算"必须拿出修复证据"的任务（M3 收尾）。
-# ★ 只放 repair：implementation / test_authoring 没有"可复现的原始失败"，
-#   机械要求改动会误伤（例如"帮我实现一个空函数"本来就可能不需要验证命令）。
-#   这也是第四批 §③ 证据关口只对 repair 生效的同一条理由。
-_REPAIR_INTENTS = ("repair",)
 
 _REFLECT_RECOVERY_PROMPT = (
     "[系统] 你刚刚又提交了一份进展汇报，而且自上一份以来**没有任何工具执行、"
@@ -153,6 +146,9 @@ class AgentConfig:
         min_evidence: int = 1,
         use_plan_phase: bool = True,
         use_reflect_phase: bool = True,
+        fast_path: bool = True,
+        reflect_mode: str = "auto",
+        reflect_every_n_turns: int = 4,
         max_verification_retries: int = 2,
         stream: bool = True,
         # ---- 上下文压缩（第五批）-------------------------------------
@@ -207,6 +203,10 @@ class AgentConfig:
         # PLAN / REFLECT 可关：便于对比「有无规划阶段」的效果差异 —— 这是学习项目该有的开关
         self.use_plan_phase = use_plan_phase
         self.use_reflect_phase = use_reflect_phase
+        self.fast_path = fast_path
+        mode_norm = (reflect_mode or "auto").strip().lower()
+        self.reflect_mode = mode_norm if mode_norm in ("auto", "always", "never") else "auto"
+        self.reflect_every_n_turns = max(0, int(reflect_every_n_turns))
         # 完成验证闸门：最后一次命令失败时，最多驳回几次"任务完成"的说法。
         # 0 = 关闭（对照实验用）
         self.max_verification_retries = max_verification_retries
@@ -231,6 +231,9 @@ class AgentConfig:
     def from_budget_config(cls, b: Any, **overrides: Any) -> "AgentConfig":
         cfg = cls(
             orchestrator=getattr(b, "orchestrator", "graph"),
+            fast_path=getattr(b, "fast_path", True),
+            reflect_mode=getattr(b, "reflect_mode", "auto"),
+            reflect_every_n_turns=getattr(b, "reflect_every_n_turns", 4),
             compact_max_chars=getattr(b, "compact_max_chars", 60_000),
             compact_keep_turns=getattr(b, "compact_keep_turns", 3),
             main_vision=getattr(b, "main_vision", False),
@@ -415,9 +418,11 @@ class AgentCore:
         self.config = config or AgentConfig()
         self.bus = bus or EventBus()
         self.policy = Policy(registry)
-        # 对比表 #12：keep_images 控制"上下文里最多留几张图"，更早的卸载成占位符
+        # 对比表 #12：keep_images 控制"上下文里最多留几张图"，更早的卸载成占位符；
+        # P1 §3.2：显式关闭逐轮滑动截断，KV 前缀稳定性由写入期 Spill + _prepare_messages 检查点修剪/压缩保障。
         self.context = ContextBuilder(
-            keep_images=getattr(self.config, "image_keep_recent", 2)
+            keep_images=getattr(self.config, "image_keep_recent", 2),
+            sliding_compress=False,
         )
         self.extra_rules = extra_rules
         # M1：历史落盘的抽象出口（runtime 传 StoreHistorySink；单测不传 → 不持久化）
@@ -595,7 +600,7 @@ class AgentCore:
         b.max_same_call_repeat = self.config.max_same_call_repeat
         b.max_errors = self.config.max_errors
         b.approval_timeout_s = self.config.approval_timeout_s
-        b.min_evidence = self.config.min_evidence
+        b.min_evidence = 0 if self._is_fast_path(state) else self.config.min_evidence
         if resumed:
             # ★ 墙钟预算的口径是"实际在跑的时间"：进程死掉的那段不该算进预算，
             #   否则断一次就把长任务的剩余时间吃掉一大截，恢复等于白恢复。
@@ -603,6 +608,8 @@ class AgentCore:
 
         self._state = state
         self._history = []
+        # 清理复用实例跨任务时残留的已修剪 tool_call_id 集合
+        self._pruner_config.shadowed_tool_call_ids.clear()
         self._resumed_from = int(resume.report.checkpoint_seq) if resumed else 0
         # 上下文压缩器：每轮调用模型前判断规模，超了就压。
         # ★ 摘要器复用同一个 adapter（不新建模型连接、不建第二套 Agent）。
@@ -615,6 +622,7 @@ class AgentCore:
         # ---- 历史持久化（M1）：sink 在 __init__ 注入；这里只重置游标 ------
         self._history_persisted = 0
         self._history_seq = 0
+        self._tool_turns_since_reflect = 0
         self._cancel_event.clear()
         self.bus.bind_task(state.task_id)
 
@@ -665,21 +673,24 @@ class AgentCore:
         #   实际上下文里只有占位符，照样猜。
         if getattr(self.config, "main_vision", False):
             self._system_prompt += (
-                "\n\n## 视觉输入（已启用）\n"
-                "当前模型支持直接读取图片。工具产出的截图会作为图片随消息一起送来，"
-                "请**优先依据图上的实际内容**判断，不要只凭工具返回的文字摘要猜测。\n"
-                "每张截图带时间戳标签，用来区分先后；较早的截图会被卸载成文本占位符"
-                "（形如「图片已卸载，原文件仍在：<路径>」）——那不是图片内容，"
-                "需要时请用 capture_screen 重新截取，或按路径自行读取。\n"
+                "\n\n## 视觉输入（已启用 · 思考与多模态统一）\n"
+                "当前主模型已具备直接视觉理解能力：\n"
+                "1. 调用 `capture_screen` 截屏或 `view_image` 读取工作区图片后，图片会随消息直接送达，"
+                "请**直接依据图上的实际内容**判断，不要经 `vision_look` 中转。\n"
+                "2. 如在 desktop 模式下需定位 UIA 树里找不到的画布/非标准控件像素坐标，可调用 `desktop_locate`。\n"
+                "3. 每张图片带时间戳/文件标签；较早的图片会被卸载成文本占位符"
+                "（形如「［图片已卸载，原文件仍在：<路径>］」）——那不是图片内容，"
+                "需要复看时请调用 `view_image`（按路径重读）或 `capture_screen` 重新截取。\n"
             )
 
         # ---- 开始 -------------------------------------------------------
         state.status = TaskStatus.RUNNING
-        if not resumed:
+        if not resumed and not self._is_fast_path(state):
             # ★ 任务开始时的文件快照：用户在此之前就有的未提交修改**不是** Agent 干的。
             #   没有这个基线，事后审计会把用户的改动算到 Agent 头上。
             #   ★ 恢复时**必须沿用**快照里的基线：重扫会把中断前 Agent 已经改过的
             #     文件当成"用户原有状态"，审计直接漏报。
+            #   ★ P1 §3.1：轻量对话任务跳过初始全盘扫描；若中途真调用工具再懒补采。
             state.baseline_files = await asyncio.to_thread(scan_tree, root)
         self.bus.task_start(
             state.goal, root, state.model,
@@ -733,7 +744,10 @@ class AgentCore:
                     {"status": "aborted", "answer": state.final_answer, "reason": "cancelled"},
                 )
             )
-            self._record_audit(state)
+            try:
+                await self._record_audit(state)
+            except asyncio.CancelledError:
+                pass
             raise
         except Exception as exc:  # noqa: BLE001 —— 顶层兜底，保证一定有 TASK_END
             log.exception("任务 %s 发生未处理异常", state.task_id)
@@ -747,7 +761,7 @@ class AgentCore:
             await self._flush_history(state)
         except Exception as exc:  # noqa: BLE001 —— 落盘失败已在 _flush 里记录
             log.warning("任务 %s 最终历史落盘失败：%s", state.task_id, exc)
-        self._record_audit(state)
+        await self._record_audit(state)
         return state
 
     # ===================================================================== #
@@ -851,76 +865,119 @@ class AgentCore:
                      [c.get("path") for c in state.scope_conflicts])
 
 
+    def _is_fast_path(self, state: TaskState) -> bool:
+        """是否为轻量/对话型 Fast-Path（跳过预检索、强制规划与强制证据门禁）。"""
+        return bool(getattr(self.config, "fast_path", True)) and state.intent == "chat"
+
+    def _should_plan(self, state: TaskState) -> bool:
+        """双引擎共用的规划判定（Graph node_budget 与 Legacy _loop 同源）。"""
+        if not self.config.use_plan_phase:
+            return False
+        if self._is_fast_path(state):
+            return False
+        if self._resumed_from and state.plan:
+            return False
+        return not state.plan and not state.plan_note
+
+    def _should_reflect(self, state: TaskState) -> tuple[bool, str]:
+        """双引擎共用的反思判定：支持 auto（按需）/ always（每轮）/ never（关闭）。"""
+        if not self.config.use_reflect_phase:
+            return False, "disabled"
+        mode = getattr(self.config, "reflect_mode", "auto")
+        if mode == "never":
+            return False, "never"
+        if mode == "always":
+            return True, "always"
+        if state.consecutive_errors >= 2:
+            return True, "consecutive_errors"
+        if state.budgets.max_turns > 0 and (state.budgets.max_turns - state.turn) <= 3:
+            return True, "low_remaining_turns"
+        interval = getattr(self.config, "reflect_every_n_turns", 4)
+        if interval > 0 and self._tool_turns_since_reflect >= interval:
+            return True, "interval"
+        return False, "skipped"
+
+    def _pre_turn_check(self, state: TaskState) -> tuple[str, str]:
+        """
+        每轮入口前置检查（Legacy _loop 与 GraphTaskEngine.node_budget 共用）：
+          1. 外部取消（优先级最高，不可被续期覆盖）
+          2. 预算超限（支持一次有界轮次/秒数续期）
+          3. 连续错误熔断
+
+        返回 `(action, note)`：
+          - `("stop", reason)`     已写入 finish() 并发送终止事件，调用方应结束循环
+          - `("extended", label)`  刚触发一次有界续期，本轮跳过规划直接继续执行
+          - `("proceed", "")`      允许正常推进本轮
+        """
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            state.finish(
+                TaskStatus.ABORTED,
+                self._fallback_answer(state, "cancelled"),
+                "cancelled",
+            )
+            self.bus.task_end("aborted", state.final_answer, "cancelled")
+            return "stop", "cancelled"
+
+        violation = state.budget_violation()
+        if violation is not None:
+            kind, limit, used = violation
+            verdict = self._budget_verdict(state, kind)
+            extended = False
+            if not state.budget_extended:
+                if kind == "turns" and verdict["extend"]:
+                    state.budget_extended = True
+                    extra = self.config.budget_extend_turns
+                    state.budgets.max_turns += extra
+                    state.budget_reason = f"{verdict['label']}（续期 +{extra} 轮）"
+                    log.info("任务 %s 预算续期 +%d 轮：%s", state.task_id, extra, verdict["label"])
+                    self.bus.error(
+                        "budget_extended",
+                        f"预算续期 +{extra} 轮：{verdict['label']}（仍在推进且无循环/冲突）",
+                        fatal=False,
+                        turn=state.turn,
+                    )
+                    extended = True
+                elif kind == "seconds" and verdict["extend_seconds"]:
+                    state.budget_extended = True
+                    extra = self.config.budget_extend_seconds
+                    state.budgets.max_seconds += extra
+                    state.budget_reason = f"{verdict['label']}（秒数续期 +{extra}s）"
+                    log.info("任务 %s 秒数预算续期 +%.0fs：%s",
+                             state.task_id, extra, verdict["label"])
+                    self.bus.error(
+                        "budget_extended",
+                        f"秒数预算续期 +{extra:.0f}s：{verdict['label']}（仍在推进且无循环/冲突）",
+                        fatal=False,
+                        turn=state.turn,
+                    )
+                    extended = True
+            if extended:
+                return "extended", verdict["label"]
+            state.budget_reason = verdict["label"] if kind == "turns" else f"budget_{kind}"
+            self.bus.budget_exceeded(kind, limit, used, turn=state.turn)
+            reason = f"budget_{kind}"
+            state.finish(TaskStatus.ABORTED, self._fallback_answer(state, reason), reason)
+            self.bus.task_end("aborted", state.final_answer, reason)
+            return "stop", reason
+
+        if state.consecutive_errors >= state.budgets.max_errors:
+            reason = "too_many_errors"
+            self.bus.budget_exceeded("errors", state.budgets.max_errors, state.consecutive_errors)
+            state.finish(TaskStatus.ABORTED, self._fallback_answer(state, reason), reason)
+            self.bus.task_end("aborted", state.final_answer, reason)
+            return "stop", reason
+
+        return "proceed", ""
+
     async def _loop(self, state: TaskState) -> None:
         # ---- PLAN（第一轮之前）------------------------------------------
-        if self.config.use_plan_phase:
+        if self._should_plan(state):
             await self._plan_phase(state)
 
         # ---- 主循环 -----------------------------------------------------
         while True:
-            # 取消检查
-            if self._cancel_event is not None and self._cancel_event.is_set():
-                state.finish(TaskStatus.ABORTED, self._fallback_answer(state, "cancelled"), "cancelled")
-                self.bus.task_end("aborted", state.final_answer, "cancelled")
-                return
-
-            # 预算检查
-            violation = state.budget_violation()
-            if violation is not None:
-                kind, limit, used = violation
-                # ---- 第六/七批：先给耗尽原因分类，再做一次**有界**续期评估 ----
-                verdict = self._budget_verdict(state, kind)
-                # ★ 轮次续期与秒数续期共用 budget_extended 标志：
-                #   整个任务生命周期**只续一次**，续的是轮次还是秒数由 kind 决定。
-                #   这样不会"轮次续了又秒数续"无限加预算，是有界续期的关键。
-                extended = False
-                if not state.budget_extended:
-                    if kind == "turns" and verdict["extend"]:
-                        # ★ 续期条件（全部是可观测事实，不是模型自述）：
-                        #   有效进展 + 无重复循环 + 无范围冲突 + 允许续期的意图。
-                        #   只续一次、有明确上限，并且记录原因 —— 不是无上限加轮次。
-                        state.budget_extended = True
-                        extra = self.config.budget_extend_turns
-                        state.budgets.max_turns += extra
-                        state.budget_reason = f"{verdict['label']}（续期 +{extra} 轮）"
-                        log.info("任务 %s 预算续期 +%d 轮：%s", state.task_id, extra, verdict["label"])
-                        self.bus.error(
-                            "budget_extended",
-                            f"预算续期 +{extra} 轮：{verdict['label']}（仍在推进且无循环/冲突）",
-                            fatal=False, turn=state.turn,
-                        )
-                        extended = True
-                    elif kind == "seconds" and verdict["extend_seconds"]:
-                        # ★ 秒数续期（第七批，新增）：墙钟预算此前无续期，一过上限
-                        #   直接砍。补一个同构的有界续期：仍在推进、无循环/冲突就
-                        #   续一次 +budget_extend_seconds。不限意图——长思考不是
-                        #   某类任务的专利。与轮次续期共用标志，只续一次。
-                        state.budget_extended = True
-                        extra = self.config.budget_extend_seconds
-                        state.budgets.max_seconds += extra
-                        state.budget_reason = f"{verdict['label']}（秒数续期 +{extra}s）"
-                        log.info("任务 %s 秒数预算续期 +%.0fs：%s",
-                                 state.task_id, extra, verdict["label"])
-                        self.bus.error(
-                            "budget_extended",
-                            f"秒数预算续期 +{extra:.0f}s：{verdict['label']}（仍在推进且无循环/冲突）",
-                            fatal=False, turn=state.turn,
-                        )
-                        extended = True
-                if not extended:
-                    state.budget_reason = verdict["label"] if kind == "turns" else f"budget_{kind}"
-                    self.bus.budget_exceeded(kind, limit, used, turn=state.turn)
-                    reason = f"budget_{kind}"
-                    state.finish(TaskStatus.ABORTED, self._fallback_answer(state, reason), reason)
-                    self.bus.task_end("aborted", state.final_answer, reason)
-                    return
-
-            # 连续错误熔断
-            if state.consecutive_errors >= state.budgets.max_errors:
-                reason = "too_many_errors"
-                self.bus.budget_exceeded("errors", state.budgets.max_errors, state.consecutive_errors)
-                state.finish(TaskStatus.ABORTED, self._fallback_answer(state, reason), reason)
-                self.bus.task_end("aborted", state.final_answer, reason)
+            action, _note = self._pre_turn_check(state)
+            if action == "stop":
                 return
 
             # ---- 新一轮 -------------------------------------------------
@@ -953,8 +1010,9 @@ class AgentCore:
                 # ---- 计划步骤结算（由证据决定，不由轮次决定）------------
                 self._advance_plan_by_evidence(state)
 
-                # ---- REFLECT（每轮工具后）--------------------------------
-                if self.config.use_reflect_phase:
+                # ---- REFLECT（按需 / 每轮）--------------------------------
+                should_ref, _ = self._should_reflect(state)
+                if should_ref:
                     finished = await self._reflect_phase(state)
                     if finished:
                         # REFLECT 阶段已判定完成并收尾
@@ -1114,6 +1172,9 @@ class AgentCore:
           代价是慢一点，收益是行为可预测、事件流可读。这个交换在学习阶段是划算的。
         """
         calls: list[ToolCall] = reply.tool_calls
+        if self._is_fast_path(state) and not state.baseline_files:
+            # Fast-Path 对话任务若中途意外调用了工具，执行前懒补采一次文件基线
+            state.baseline_files = await asyncio.to_thread(scan_tree, state.workspace)
         tb = TurnBuilder()
         tb.add_assistant(reply.content, calls, reasoning=reply.reasoning)
 
@@ -1177,108 +1238,23 @@ class AgentCore:
         )
 
         self._history.extend(tb.build())
+        self._tool_turns_since_reflect += 1
 
     # ===================================================================== #
-    # 文件读取复用（第五批）
+    # 文件读取复用（委托 read_cache）
     # ===================================================================== #
     def _build_read_index(self, state: TaskState) -> list[dict[str, Any]]:
-        """
-        生成「已读取文件清单」：模型据此决定要不要重读。
-
-        ★ 每个条目回答模型最关心的三个问题：
-          ① 这个文件我读过吗？读到哪一轮？
-          ② 那份原文**现在还在上下文里吗**？（被压缩掉就得重读）
-          ③ 读取之后文件变过吗？（hash 变过 / 被我改过）
-
-        ★ 这个清单只是辅助信息：不扩大 allowed_paths、不替代权限检查，
-          模型也始终可以重新读取（不确定就重读是正确行为）。
-        """
-        out: list[dict[str, Any]] = []
-        for path, info in (state.read_cache or {}).items():
-            h = str(info.get("hash") or "")
-            header = self._read_cache_header(path, h, info.get("lines"))
-            in_ctx = any(m.role == "tool" and header in (m.content or "")
-                         for m in self._history)
-            out.append({
-                "path": path,
-                "hash": h[:12],
-                "turn": info.get("turn"),
-                "lines": info.get("lines"),
-                "range": info.get("range"),
-                "in_context": in_ctx,
-            })
-        # 最近的排前面，最多 8 条（清单本身也是上下文，不能膨胀）
-        out.sort(key=lambda x: -(x.get("turn") or 0))
-        return out[:8]
+        return read_cache.build_read_index(state, self._history)
 
     def _track_read_cache(self, state: TaskState, tc: ToolCall, res: ToolResult) -> None:
-        """
-        维护任务级读取缓存：读到的记下来，被写/改/删的立刻失效。
-
-        ★ 关键点：**缓存永远不提供内容**，只提供"这个文件上次读到的 hash"。
-          内容每次都由 read_file 现场读盘，所以不可能返回过期源码。
-          缓存真正的用处有两个：
-            ① 识别"重复读取"（同 hash）→ 上下文里不必再放一份全文
-            ② 识别"文件在我们读之后变了"（hash 不同）→ 摘要里如实标注
-        """
-        if not res.ok or not isinstance(res.data, dict):
-            return
-        data = res.data
-        if tc.name == "read_file" and data.get("path"):
-            path = _scope_norm(str(data["path"]))
-            h = str(data.get("hash") or "")
-            prev = state.read_cache.get(path)
-            if prev and prev.get("hash") and h and prev["hash"] != h:
-                state.cache_notes.append(
-                    f"{path} 在第 {prev.get('turn')} 轮之后被改动"
-                    f"（hash {prev.get('hash')} → {h}）"
-                )
-            state.read_cache[path] = {
-                "hash": h,
-                "lines": data.get("lines"),
-                "size": data.get("size"),
-                "turn": state.turn,
-                "range": data.get("range"),
-            }
-        # 写类工具改过的文件 → 缓存立即失效
-        change = data.get("change") if isinstance(data.get("change"), dict) else None
-        if change and change.get("path"):
-            path = _scope_norm(str(change["path"]))
-            if path in state.read_cache:
-                state.cache_notes.append(f"{path} 已被 Agent 修改，读取缓存失效")
-                state.read_cache.pop(path, None)
+        read_cache.track_read_cache(state, tc, res)
 
     def _read_cache_marker(self, state: TaskState, tc: ToolCall, res: ToolResult) -> str | None:
-        """
-        同一文件、同一 hash 之前已经读过，且**那份内容还在上下文里** →
-        这一条只放一个命中标记，不再重复塞全文。
-
-        ★ 判断"还在上下文里"的方法：历史里存在带同样读取标记的工具消息。
-          标记由 read_file 结果的 header 行提供（见 _read_cache_header）。
-          如果那份内容已被压缩掉，标记也就不在了 → 照常给全文（宁可多花 token，
-          也不能让模型拿着过期内容去改代码）。
-        """
-        if tc.name != "read_file" or not res.ok or not isinstance(res.data, dict):
-            return None
-        path = _scope_norm(str(res.data.get("path") or ""))
-        h = str(res.data.get("hash") or "")
-        if not path or not h:
-            return None
-        header = self._read_cache_header(path, h, res.data.get("lines"))
-        for m in self._history:
-            if m.role == "tool" and header in (m.content or ""):
-                prev = state.read_cache.get(path) or {}
-                return (
-                    f"（读取复用：{path} 与第 {prev.get('turn', '?')} 轮读到的内容完全一致，"
-                    f"hash={h}，{res.data.get('lines')} 行。上下文里已有同一份内容，"
-                    f"此处不再重复贴出；如需重新查看请指定 offset/limit。）"
-                )
-        return None
+        return read_cache.read_cache_marker(state, self._history, tc, res)
 
     @staticmethod
     def _read_cache_header(path: str, h: str, lines: Any) -> str:
-        """读取结果的标记行（用于识别"上下文里是否已有同一份内容"）。"""
-        return f"[读取 {path} | sha256:{h} | {lines} 行]"
+        return read_cache.read_cache_header(path, h, lines)
 
     async def _one_tool_call(self, state: TaskState, tc: ToolCall) -> ToolResult | None:
         """处理单个工具调用：ACT 事件 → Policy → 审批 → 执行 → OBSERVE 事件。"""
@@ -1290,8 +1266,9 @@ class AgentCore:
                            source=getattr(tool_obj, "source", None))
 
         # ---- Policy 校验 -------------------------------------------------
-        ctx = make_context(state)
+        ctx = make_context(state, cancel_event=self._cancel_event)
         ctx.spawner = self.spawner      # M5：子任务能力随上下文下发（工具不持有全局状态）
+        ctx.registry = self.registry    # 子任务继承父任务当前已按权限模式过滤的注册表
         ctx.bus = self.bus              # M6：工作流工具用它发 workflow.state 事件
         ctx.user_input = self._user_input  # ask_user 工具用它挂起等用户回答
         ctx.skills = getattr(self, "_skills", None)  # skill 工具用它载入技能正文
@@ -1420,20 +1397,10 @@ class AgentCore:
     async def _reflect_phase(self, state: TaskState) -> bool:
         """
         REFLECT 阶段：让模型自评进展。返回 True 表示任务已在此收敛。
-
-        ★ 这个阶段的价值在哪？
-          它把「我做得怎么样了」变成一个**必须显式回答的问题**。
-          没有它，模型会一直调用工具直到 token 或轮次耗尽 ——
-          这正是老项目那种裸循环的典型失败模式。
-
-          有了它，模型每轮都要面对：「我的 next_action 是什么？」
-          当它发现自己答不出具体动作时，就会倾向于收尾。
-
-        代价是每轮多一次模型往返（时间和成本）。
-        所以做成可关闭的开关（config.use_reflect_phase），
-        便于对比实验 —— 这正是学习项目该提供的。
         """
         from ..prompts.system import REFLECT_PROMPT
+
+        self._tool_turns_since_reflect = 0
 
         msgs = await self._prepare_messages(
             state,
@@ -1560,7 +1527,7 @@ class AgentCore:
                     for s in leftover
                 )
             ))
-        audit = self._ensure_audit(state)
+        audit = await self._ensure_audit(state)
         block = self._audit_block(audit)
         if block:
             msgs.append(Message.system(
@@ -1576,7 +1543,7 @@ class AgentCore:
         if state.intent != "unknown":
             extra.append(f"系统将该任务理解为「{state.intent}」"
                          f"（依据：{'；'.join(state.intent_reasons[:2])}）")
-        ev, risks = self._verification_view(state)
+        ev, risks = await self._verification_view(state)
         if ev:
             extra.append(f"当前证据等级 {ev.get('grade')}：{'；'.join(ev.get('reasons') or [])}")
             if ev.get("unverified"):
@@ -1630,7 +1597,7 @@ class AgentCore:
         # 没做完的步骤要写在答复里，不能只让计划面板自己显示
         answer = self._note_incomplete_steps(state, answer)
         # 意图 / 证据等级 / 验证风险：把"做完"和"验证过"分开说
-        answer = self._note_verification(state, answer, status)
+        answer = await self._note_verification(state, answer, status)
         answer = self._note_rag_sources(state, answer)
 
         state.finish(status, answer, reason)
@@ -1737,193 +1704,51 @@ class AgentCore:
         }
 
     # ===================================================================== #
-    # 项目知识检索（M3）
+    # 项目知识检索（委托 rag_coordinator）
     # ===================================================================== #
     def _mark_rag_usage(self, state: TaskState) -> list[str]:
-        """
-        判断注入的资料里，哪些**被后续步骤真实引用**。
-
-        ★ 判据只看可观测事实，不看模型的自述：
-          · 后续工具调用读过这个路径（read_file path == hit.path）；
-          · 最终答复里出现了这个路径或 `path:line`。
-          命中就记进 `state.rag_used`，一条都没有就留空 —— 不谎称"结论来自 RAG"。
-        """
-        if not state.rag_hits:
-            state.rag_used = []
-            return []
-        answer_text = state.final_answer or ""
-        touched = {str((e.args or {}).get("path") or "") for e in state.tool_events}
-        used: list[str] = []
-        for hit in state.rag_hits:
-            path = str(hit.get("path") or "")
-            locator = str(hit.get("locator") or "")
-            if not path:
-                continue
-            if path in touched or path in answer_text or (locator and locator in answer_text):
-                used.append(locator or path)
-        state.rag_used = used
-        for q in state.rag_queries:
-            if q.get("injected"):
-                q["used"] = len(used)
-        return used
+        return rag_coordinator.mark_rag_usage(state)
 
     def _note_rag_sources(self, state: TaskState, answer: str) -> str:
-        """
-        在最终答复里补一句**机器判定**的检索依据（只在确有引用时）。
-
-        ★ 为什么放在答复里而不是新开事件：引用关系是**任务收尾时**才算得出来，
-          而 rag.result 在检索那一刻就发了。为了不新增事件类型（会动契约），
-          把它写进最终答复的机器判定段 —— 位置与"证据等级"一致，语义也一致。
-        """
-        used = self._mark_rag_usage(state)
-        if not used or not state.rag_hits:
-            return answer
-        shown = "、".join(used[:4]) + ("…" if len(used) > 4 else "")
-        block = (
-            f"- 检索依据：注入的 {len(state.rag_hits)} 条资料中，"
-            f"有 {len(used)} 条被后续步骤引用（{shown}）；"
-            "其余资料未被引用，不作为结论依据。"
-        )
-        return answer.rstrip() + "\n\n" + block
+        return rag_coordinator.note_rag_sources(state, answer)
 
     async def _prefetch_knowledge(self, state: TaskState) -> None:
-        """
-        任务开始时：增量更新索引 + 用用户目标检索一次，命中就注入上下文。
-
-        ★ 为什么自动检索放在"任务开始"而不是每轮：
-          每轮都检索会 (a) 反复烧查询时间 (b) 把上下文越塞越乱。
-          开始一次覆盖"用户这句话问的是什么"；后续需要更多资料由模型
-          自己调 search_docs —— 两种入口共用同一个 KnowledgeBase。
-        ★ 失败处理：检索是**增强**，不是前置条件。索引建不起来就记事件、
-          把原因留在 state.rag_index，然后照常跑任务（不阻断）。
-        ★ 事件先 retrieve 后 result：前端能看到"正在检索"，而不是干等。
-        """
-        kb = self.knowledge
-        if kb is None or not getattr(kb, "usable", False) or not self.config.rag_auto:
-            return
-        goal = (state.goal or "").strip()
-        if not goal:
-            return
-
-        try:
-            stats = await asyncio.to_thread(kb.ensure_indexed, state.workspace)
-            state.rag_index = stats.to_dict()
-        except Exception as exc:  # noqa: BLE001 —— 索引失败不能拖垮任务
-            state.rag_index = {"error": f"{type(exc).__name__}: {exc}"}
-            self.bus.rag_result(
-                {"query": goal, "mode": "auto", "count": 0, "found": 0, "chars": 0,
-                 "elapsed_ms": 0, "reason": "index_error", "injected": False,
-                 "error": state.rag_index["error"], "hits": []},
-                turn=state.turn,
-            )
-            log.warning("任务 %s 建立索引失败：%s", state.task_id, exc)
-            return
-
-        query, source = build_query(goal)
-        await self._retrieve_and_inject(state, query, mode="auto", k=kb.config.top_k,
-                                       query_source=source)
+        await rag_coordinator.prefetch_knowledge(
+            state,
+            knowledge=self.knowledge,
+            rag_auto=self.config.rag_auto,
+            fast_path=self._is_fast_path(state),
+            bus=self.bus,
+        )
 
     async def _plan_knowledge(self, state: TaskState, titles: list[str]) -> None:
-        """
-        M4.2：计划出来之后，用「目标 + 前几个步骤标题」再检索一次。
-
-        ★ 为什么需要第二次：任务开始时只能按整句话查；计划出来后才知道
-          真正要做的是"读约定 / 改 average / 跑 pytest"这类具体动作。
-          步骤标题比整段目标更接近检索词。
-        ★ 边界：每个任务**自动检索最多 2 次**（任务开始 + 计划后），
-          且不会重复用同样的查询 —— 不为了"看起来用了 RAG"而反复检索。
-        """
-        kb = self.knowledge
-        if kb is None or not getattr(kb, "usable", False) or not self.config.rag_auto:
-            return
-        auto_done = sum(1 for q in state.rag_queries
-                        if str(q.get("mode", "")).startswith("auto"))
-        if auto_done >= 2 or not titles:
-            return
-        query, source = build_query(state.goal, plan_steps=list(titles))
-        if any(q.get("query") == query for q in state.rag_queries):
-            return
-        await self._retrieve_and_inject(state, query, mode="auto-plan",
-                                        k=kb.config.top_k, query_source=source)
+        await rag_coordinator.plan_knowledge(
+            state,
+            titles,
+            knowledge=self.knowledge,
+            rag_auto=self.config.rag_auto,
+            fast_path=self._is_fast_path(state),
+            bus=self.bus,
+        )
 
     async def _retrieve_and_inject(
         self, state: TaskState, query: str, *, mode: str, k: int,
         query_source: str = "goal",
     ) -> None:
-        """检索一次并把结果写进 state（含事件留痕）。自动路径用。"""
-        kb = self.knowledge
-        if kb is None:
-            return
-        self.bus.rag_retrieve(
-            {"query": query, "mode": mode, "k": k, "index": state.rag_index,
-             "query_source": query_source},
-            turn=state.turn,
+        await rag_coordinator.retrieve_and_inject(
+            state,
+            query,
+            knowledge=self.knowledge,
+            bus=self.bus,
+            mode=mode,
+            k=k,
+            query_source=query_source,
         )
-        try:
-            outcome = await asyncio.to_thread(kb.retrieve, state.workspace, query, k=k)
-        except Exception as exc:  # noqa: BLE001
-            self.bus.rag_result(
-                {"query": query, "mode": mode, "count": 0, "found": 0, "chars": 0,
-                 "elapsed_ms": 0, "reason": "error", "injected": False,
-                 "error": f"{type(exc).__name__}: {exc}", "hits": []},
-                turn=state.turn,
-            )
-            return
-
-        injected = bool(outcome.hits)
-        payload = outcome.to_event()
-        payload.update(mode=mode, injected=injected, query_source=query_source,
-                       retrieval=outcome.retrieval, degraded=outcome.degraded)
-        self.bus.rag_result(payload, turn=state.turn)
-        state.rag_queries.append({
-            "query": query, "mode": mode, "count": len(outcome.hits),
-            "found": outcome.found, "chars": outcome.chars,
-            "elapsed_ms": outcome.elapsed_ms, "injected": injected,
-            "reason": outcome.reason, "query_source": query_source, "used": 0,
-            "retrieval": outcome.retrieval, "degraded": outcome.degraded,
-        })
-        if injected:
-            # ★ 只有"真的进了上下文"才记 rag_hits —— 与"检索到但没注入"区分开
-            state.rag_hits = [{**h.to_dict(), "text": h.text} for h in outcome.hits]
-            state.rag_context_block = kb.build_context_block(outcome)
-            log.info("任务 %s 预检索命中 %d 条（%d 字符），已注入上下文",
-                     state.task_id, len(outcome.hits), len(state.rag_context_block))
 
     def _note_rag_tool_result(
         self, state: TaskState, tc: ToolCall, res: ToolResult, duration_ms: int
     ) -> None:
-        """
-        模型主动调用 search_docs 之后补一对 RAG 事件。
-
-        ★ 为什么在这里补，而不是让工具自己发事件：
-          工具是"无全局状态的纯组件"，不该持有 bus；事件统一由 core 发，
-          这样两种引擎、两条调用路径（自动/工具）的事件形状必然一致。
-        """
-        data = res.data if isinstance(res.data, dict) else {}
-        hits = data.get("hits") or []
-        payload = {
-            "query": data.get("query") or str(tc.arguments.get("query") or ""),
-            "mode": "tool",
-            "count": len(hits),
-            "found": data.get("found", len(hits)),
-            "chars": sum(len(str(h.get("text") or "")) for h in hits),
-            "elapsed_ms": data.get("elapsed_ms", duration_ms),
-            "reason": "" if hits else (data.get("reason") or "no_hit"),
-            "injected": bool(res.ok and hits),
-            "hits": [
-                {k: v for k, v in h.items() if k != "text"} for h in hits
-            ],
-        }
-        if not res.ok:
-            payload["reason"] = "error"
-            payload["error"] = (res.error or {}).get("message", res.summary)[:300]
-        self.bus.rag_result(payload, turn=state.turn)
-        state.rag_queries.append({
-            "query": payload["query"], "mode": "tool", "count": payload["count"],
-            "found": payload["found"], "chars": payload["chars"],
-            "elapsed_ms": payload["elapsed_ms"], "injected": payload["injected"],
-            "reason": payload["reason"],
-        })
+        rag_coordinator.note_rag_tool_result(state, tc, res, duration_ms, bus=self.bus)
 
     # ===================================================================== #
     # 上下文压缩接线（第五批）
@@ -1975,7 +1800,7 @@ class AgentCore:
         if compactor is None or not self._history:
             return msgs
 
-        need, reason, stats = compactor.should_compact(msgs)
+        need, reason, stats = compactor.should_compact(msgs, history=self._history)
         if not need:
             return msgs
 
@@ -1987,14 +1812,17 @@ class AgentCore:
         )
         if pruned:
             msgs = _build(self._history)
-            stats = measure(msgs)
+            need, reason, stats = compactor.should_compact(msgs, history=self._history)
+            state.context_last = stats.as_dict()
             log.info(
                 "任务 %s 修剪了 %d 条工具结果（中间部分替换为标记）",
                 state.task_id, pruned,
             )
+            if not need:
+                return msgs
 
         outcome = await compactor.compact(
-            state, self._history, before=stats, reason=reason
+            state, self._history, reason=reason
         )
         state.compaction_log.append(outcome.as_dict())
         if not outcome.triggered:
@@ -2018,7 +1846,9 @@ class AgentCore:
         self.bus.context_compacted(outcome.as_dict(), turn=state.turn)
         if outcome.notes:
             log.info("任务 %s 压缩附注：%s", state.task_id, "；".join(outcome.notes))
-        return _build(self._history)
+        new_msgs = _build(self._history)
+        state.context_last = measure(new_msgs).as_dict()
+        return new_msgs
 
     async def _summarize_history(self, text: str) -> str | None:
         """
@@ -2196,7 +2026,7 @@ class AgentCore:
             return "stop"
 
         answer = self._note_incomplete_steps(state, answer)
-        answer = self._note_verification(state, answer, TaskStatus.DONE)
+        answer = await self._note_verification(state, answer, TaskStatus.DONE)
         answer = self._note_rag_sources(state, answer)
         # M1：最终答复也进入历史（任务结束 → 持久化历史完整）
         self._history.append(Message.assistant(answer))
@@ -2436,216 +2266,30 @@ class AgentCore:
             self.bus.plan([s.to_dict() for s in state.plan], state.plan_note, turn=state.turn)
 
     # ===================================================================== #
-    # 改动范围审计（第二批）
+    # 改动范围审计与验证闸门（委托 audit_gate）
     # ===================================================================== #
-    def _ensure_audit(self, state: TaskState, *, refresh: bool = False) -> dict[str, Any]:
-        """
-        算出（并缓存）本次任务的文件改动范围审计。
+    @classmethod
+    def _compute_audit_sync(cls, **kw: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return audit_gate.compute_audit_sync(scanner=scan_tree, **kw)
 
-        `refresh=True` 时重新扫描（收尾确认要看到最新改动），
-        并把旧审计里的风险状态（explained/resolved/...）按路径合并回来 ——
-        不合并的话，每次重扫都会把 Agent 已给出的解释丢掉。
-        """
-        if state.audit and not refresh:
-            return state.audit
-        prev_risks = {r.get("path"): r for r in (state.risks or [])}
+    async def _ensure_audit(self, state: TaskState, *, refresh: bool = False) -> dict[str, Any]:
+        return await audit_gate.ensure_audit(state, refresh=refresh, scanner=scan_tree)
 
-        after = scan_tree(state.workspace)
-        delta = diff_tree(state.baseline_files, after)
-        tool_paths = {_scope_norm(c.path) for c in state.change_records}
-
-        changed: list[dict[str, Any]] = []
-        for kind in ("added", "modified", "deleted"):
-            for rel in delta[kind]:
-                changed.append({
-                    "path": rel,
-                    "kind": kind,
-                    # ★ 归因分三档，不混为一谈：
-                    #   tool        工具改的（有 change_records 留痕，确定）
-                    #   unattributed 文件变了但没有工具留痕 —— 可能是命令的副作用
-                    #               （sed / 脚本 / pip 写文件），也可能是外部修改，
-                    #               无法可靠区分，所以标成"来源不明"
-                    "via": "tool" if _scope_norm(rel) in tool_paths else "unattributed",
-                    "uncertain": bool(after.get(rel, {}).get("uncertain")),
-                })
-
-        audit = {
-            "baseline_files": len(state.baseline_files),
-            "scanned_files": len(after),
-            "changed": changed,
-            "out_of_scope": [c["path"] for c in changed
-                             if not within_allowed(c["path"], state.allowed_paths)],
-            "forbidden": [c["path"] for c in changed
-                          if _scope_hits(c["path"], state.forbidden_paths)],
-            "unattributed": [c["path"] for c in changed if c["via"] == "unattributed"],
-            "allowed_paths": state.allowed_paths,
-            "forbidden_paths": state.forbidden_paths,
-        }
-
-        # ---- 第三批：验证可信度风险 + 证据分级 -------------------------
-        # ★ 只在这里算一次并缓存：风险列表是**任务级结论**，
-        #   不是每轮都要重算重报的东西（否则事件流会被重复告警淹掉）。
-        risks = detect_risks(
-            changed,
-            constraints=state.constraints,
-            forbidden_paths=state.forbidden_paths,
-            read_text=lambda rel: self._read_changed_text(state, rel),
-        )
-        audit["risks"] = risks
-        audit["intent"] = state.intent
-        audit["intent_confidence"] = state.intent_confidence
-
-        # 合并旧状态：解释与结论不因重扫而丢失（状态属于路径，不属于扫描）
-        for r in risks:
-            prev = prev_risks.get(r.get("path"))
-            if prev and prev.get("status"):
-                r["status"] = prev["status"]
-                r["explanation"] = prev.get("explanation", "")
-                r["resolution"] = prev.get("resolution", "")
-                r["changed_verification"] = prev.get("changed_verification", False)
-                if prev.get("contradiction_seen"):
-                    r["contradiction_seen"] = True   # 历史痕迹跨轮保留
-
-        audit["evidence"] = self._grade_now(state, risks)
-        state.audit = audit
-        state.risks = risks
-        return audit
-
-    def _verification_view(self, state: TaskState) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """
-        收尾前统一入口：确保文件审计算过（有缓存），返回 (证据, 风险)。
-
-        ★ 为什么需要它：分支 B（模型直接给正文）以前从不调用 `_ensure_audit`，
-          于是那条路径上 `state.risks` 永远是空的 —— 风险检测只对
-          "走 FINAL 阶段"的任务生效。两条收尾路径必须一致。
-        """
-        try:
-            self._ensure_audit(state)
-        except Exception as exc:  # noqa: BLE001 —— 审计失败不能挡住收尾
-            log.warning("任务 %s 审计失败：%s", state.task_id, exc)
-        risks = state.risks or (state.audit or {}).get("risks") or []
-        return self._grade_now(state, risks), risks
+    async def _verification_view(
+        self, state: TaskState, *, refresh: bool = False
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return await audit_gate.verification_view(state, refresh=refresh, scanner=scan_tree)
 
     def _grade_now(self, state: TaskState, risks: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        """
-        按**当前**状态算证据等级。
-
-        ★ 为什么不缓存：文件审计（扫描磁盘）很贵，缓存；
-          证据分级只是把 command_history / change_records / risks 折算一下，极便宜，
-          而且必须反映"刚刚又跑了一次命令"的变化。
-        """
-        if risks is None:
-            risks = state.risks or (state.audit or {}).get("risks") or []
-        ev = grade_evidence(
-            command_history=[c.to_dict() for c in state.command_history],
-            change_turns=[c.turn for c in state.change_records],
-            risks=risks,
-            intent=state.intent,
-        )
-        state.evidence = ev
-        return ev
-
-    @staticmethod
-    def _read_changed_text(state: TaskState, rel: str, limit: int = 200_000) -> str:
-        """读一个改动文件的当前内容（用于风险模式扫描）。读不了返回空串。"""
-        try:
-            p = Path(state.workspace) / rel
-            if not p.is_file() or p.stat().st_size > limit:
-                return ""
-            return p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return ""
+        return audit_gate.grade_now(state, risks)
 
     @staticmethod
     def _audit_block(audit: dict[str, Any]) -> str:
-        """给最终答复用的机器生成审计小结（不替代模型自己的说明）。"""
-        if not audit:
-            return ""
-        changed = audit.get("changed") or []
-        lines = [
-            "## 文件改动范围审计（机器生成）",
-            f"- 工作区基线 {audit.get('baseline_files', 0)} 个文件，"
-            f"结束时 {audit.get('scanned_files', 0)} 个",
-            f"- 变动 {len(changed)} 个："
-            f"新增 {sum(1 for c in changed if c['kind'] == 'added')}、"
-            f"修改 {sum(1 for c in changed if c['kind'] == 'modified')}、"
-            f"删除 {sum(1 for c in changed if c['kind'] == 'deleted')}",
-        ]
-        for c in changed[:20]:
-            mark = {"added": "+", "modified": "~", "deleted": "-"}.get(c["kind"], "?")
-            via = "（工具）" if c["via"] == "tool" else "（来源不明：可能是命令副作用）"
-            flag = " ⚠不确定" if c.get("uncertain") else ""
-            lines.append(f"  {mark} {c['path']} {via}{flag}")
-        if len(changed) > 20:
-            lines.append(f"  …以及另外 {len(changed) - 20} 个")
+        return audit_gate.audit_block(audit)
 
-        if audit.get("forbidden"):
-            lines.append(f"- ⚠ 命中禁止修改路径：{', '.join(audit['forbidden'])}")
-        if audit.get("out_of_scope"):
-            lines.append(f"- ⚠ 超出允许范围：{', '.join(audit['out_of_scope'])}")
-        if audit.get("unattributed"):
-            lines.append(
-                "- ⚠ 有变动的文件没有工具留痕（可能是 run_command 的副作用，"
-                "也可能是任务期间的外部修改，无法可靠区分）："
-                f"{', '.join(audit['unattributed'])}"
-            )
-        return "\n".join(lines)
+    async def _record_audit(self, state: TaskState) -> None:
+        await audit_gate.record_audit(state, bus=self.bus, scanner=scan_tree)
 
-    def _record_audit(self, state: TaskState) -> None:
-        """
-        任务结束后落地审计结果：存进 state、发事件、附到最终答复后面。
-
-        ★ 为什么附在答复**后面**而不是拦在前面：
-          模型的自述是"它认为自己做了什么"，机器的审计是"文件实际怎么变的"。
-          两者都要保留，顺序上让证据跟在说法后面，读者自己判断。
-        """
-        try:
-            audit = self._ensure_audit(state)
-        except Exception as exc:  # noqa: BLE001 —— 审计失败不该让任务看起来失败
-            log.exception("改动范围审计失败")
-            state.audit = {"error": f"{type(exc).__name__}: {exc}"}
-            return
-
-        bad = audit.get("forbidden") or []
-        oos = audit.get("out_of_scope") or []
-        if bad or oos:
-            msg = "改动范围异常："
-            if bad:
-                msg += f" 命中禁止路径 {bad}"
-            if oos:
-                msg += f" 超出允许范围 {oos}"
-            self.bus.error("scope_audit", msg, fatal=False, turn=state.turn)
-            log.warning("任务 %s %s", state.task_id, msg)
-
-        # ---- 第三批：验证可信度风险（只报一次）---------------------------
-        # ★ 为什么强调"一次"：风险是**任务级结论**，每轮重报会把事件流
-        #   淹掉，还会诱导模型反复解释同一件事（真实回归里见过这类循环）。
-        risky = [r for r in (state.risks or []) if r.get("level") in ("medium", "high")]
-        if risky:
-            high = [r["path"] for r in risky if r["level"] == "high"]
-            med = [r["path"] for r in risky if r["level"] == "medium"]
-            parts = []
-            if high:
-                parts.append(f"高风险 {high}")
-            if med:
-                parts.append(f"需解释 {med}")
-            self.bus.error(
-                "verification_risk",
-                "检测到可能影响验证可信度的改动：" + "；".join(parts)
-                + "。测试通过不等于原始问题已修复，请结合改动原因判断。",
-                fatal=False,
-                turn=state.turn,
-            )
-            log.warning("任务 %s 验证可信度风险：%s", state.task_id, parts)
-
-        if state.final_answer and (bad or oos or audit.get("unattributed")):
-            block = self._audit_block(audit)
-            if block and block not in state.final_answer:
-                state.final_answer = state.final_answer.rstrip() + "\n\n---\n" + block + "\n"
-
-    # ===================================================================== #
-    # 完成验证闸门
-    # ===================================================================== #
     @staticmethod
     def _describe_call(tc: Any) -> str:
         """把一次工具调用还原成"人看得懂的命令串"，用于错误提示和留痕。"""
@@ -2656,255 +2300,16 @@ class AgentCore:
         return cmd[:200]
 
     async def _verification_gate(self, state: TaskState) -> tuple[str, str]:
-        """
-        收尾前问一句：**这次"完成"到底有没有证据支撑？**
-
-        返回 `(kind, detail)`：
-
-            "ok"     → 可以正常收尾
-            "reject" → 驳回这次"完成"的说法，把证据回灌给模型
-            "fail"   → 已经提醒过了还是这么说 → 如实按「未通过验证」收尾
-
-        ★ 第三批：三道关口，按顺序过。
-          ① 意图关口：diagnostic / verification 任务的失败命令**就是交付物**，
-             不该被拦（旧实现用"改没改文件"猜这个，猜不准）。
-          ② 命令关口：最后一次执行失败 → 不能算完成。
-          ③ 证据关口：命令是绿的，但证据指不回用户的问题（等级 C）→ 也不能算完成。
-             exit_code=0 只证明"这条命令跑通了"，不证明"用户的问题解决了"。
-
-        ★ 为什么证据关口只拦 C 不拦 B？
-          B 是"部分相关"（比如没观察到失败场景）。这种情况应该**披露**而不是拦截 ——
-          拦得太狠会让正常任务反复被驳回，模型开始学会糊弄。
-
-        ★ 为什么不解析模型的话来判断它是不是在"声称成功"？
-          那太脆。这里全部用可观测事实：意图 + 改动 + 退出码 + 证据等级。
-        """
-        if self.config.max_verification_retries <= 0:
-            return "ok", ""
-
-        # ---- ① 意图关口 ----
-        if state.intent in ("diagnostic", "verification"):
-            return "ok", ""
-
-        # ---- ② 命令关口 ----
-        rec = state.failed_verification()
-        if rec is not None and state.change_records:
-            detail = f"命令 `{rec.command}` 退出码 {rec.exit_code}（第 {rec.turn} 轮）"
-            tail = (rec.stderr_tail or "").strip()
-            if tail:
-                detail += "；stderr 末尾：" + " / ".join(tail.splitlines()[-3:])[:300]
-
-            if state.verification_retries < self.config.max_verification_retries:
-                state.verification_retries += 1
-                return "reject", (
-                    f"[系统] 最后一次执行失败了：{detail}。\n"
-                    "这个任务已经修改过文件，所以不能按「完成」收尾。二选一：\n"
-                    "· 如果这是你要修复的问题 —— 请修复后用 run_command 重新验证；\n"
-                    "· 如果这个失败本身无法修复、或正是用户要你报告的结果 —— "
-                    "在答复里明确写清楚失败原因、已尝试的方案和现状，不要写成已修复。"
-                )
-            return "fail", detail
-
-        # ---- ②b 修复意图 + 零改动 + 零命令 = 未验证（M3 收尾）------------
-        # ★ 真实运行证据：意图 repair、模型空回复、没有改任何文件、没有跑任何命令，
-        #   最终却以 done 结束（GUI 显示"完成"，而答复自称"未修复"）。
-        #   原来的注释假设"没动过文件 = 观测/汇报型任务"，但 repair 不是观测任务：
-        #   停下不等于修好。所以这里先拦一次。
-        # ★ 为什么不机械要求"必须改文件"：如果任务本来就不需要改（问题不存在、
-        #   或已被别处修好），agent 应该**跑一条命令给出证据**（例如跑测试）。
-        #   命令一旦存在就不走这条分支，交给下面的证据/风险关口判断。
-        if (state.intent in _REPAIR_INTENTS
-                and not state.change_records
-                and not state.command_history):
-            detail = (
-                "意图是「修复」，但既没有文件改动，也没有任何验证命令 —— 无法证明问题已修复。"
-            )
-            if state.verification_retries < self.config.max_verification_retries:
-                state.verification_retries += 1
-                return "reject", (
-                    "[系统] 你停下来了，但系统没有看到任何文件改动，也没有看到验证命令。\n"
-                    "修复类任务不能只凭「我停下了」判定完成。二选一：\n"
-                    "· 真的去改：用 edit_file / write_file 修改目标文件，"
-                    "再用 run_command 跑能复现原始问题的命令；\n"
-                    "· 如果问题本来就不存在（或已被别处修好）：跑一条命令给出证据"
-                    "（例如测试命令与退出码），并在答复里说明为什么不需要改动。"
-                )
-            return "fail", detail
-
-        # ---- ②c 明确诉求 + 零改动 + 零命令 = 没干活（步骤 8 灰度发现的缺口）----
-        # ★ 真实事故：用户要求「创建 hello.py 并运行验证」，模型只 list_files
-        #   就收尾，零改动、零命令，终态却是 done —— 用户要的交付物一件没有。
-        #   ②b 只覆盖 intent=repair，创建类诉求完全漏掉。
-        # ★ 为什么不机械要求"必须改文件"：如果任务本来就不需要动手
-        #   （文件已存在且符合要求、或用户要的产物已具备），
-        #   跑一条命令给证据即可 —— 命令一旦存在就不走这条分支。
-        # ★ 只读约束下不拦：用户明说"只读/不要改"时，write-demand 已在
-        #   has_write_demand 里被否定从句剥掉；这里再加一道约束兜底。
-        if (not state.change_records
-                and not state.command_history
-                and not state.constraints.get("read_only")):
-            demand, verb = has_write_demand(state.goal)
-            if demand:
-                detail = (
-                    f"用户要求「{verb}」，但既没有文件改动，也没有任何命令 —— 没有产生交付物。"
-                )
-                if state.verification_retries < self.config.max_verification_retries:
-                    state.verification_retries += 1
-                    return "reject", (
-                        f"[系统] 用户的要求里包含「{verb}」，但系统没有看到任何文件改动，"
-                        "也没有看到任何命令。\n"
-                        "这类任务不能只凭「我看过了 / 我说明了」就判定完成。二选一：\n"
-                        "· 真的去做：用 write_file / edit_file 产出文件，"
-                        "再用 run_command 或 terminal 跑一遍验证；\n"
-                        "· 如果确实不需要动手（目标已存在且符合要求）："
-                        "跑一条能证明现状的命令，并在答复里说明为什么不需要改动。"
-                    )
-                return "fail", detail
-
-        # ---- ②d desktop 点击后必须验证（computer use 闭环）------------
-        # ★ 真实事故：模型调用 desktop_click 点了一下屏幕，然后直接说"已完成"，
-        #   没有任何证据表明它点对了。这和 repair 闸门是同一个病灶：
-        #   "说完成但没证据"。
-        # ★ 判定逻辑（可观测事实，不解析模型的话）：
-        #   找到最后一次**成功**的 desktop_click（原生或 MCP），
-        #   如果它之后没有任何"观察类"调用（capture_screen / desktop_locate /
-        #   desktop_snapshot / desktop_find / desktop_get / desktop_is /
-        #   desktop_screenshot），说明点击后没有验证 → 拦一次。
-        # ★ 只拦成功的点击：点失败（ok=False）时模型应该如实报告失败，
-        #   不需要它再验证（它自己都知道没点到）。
-        # ★ 插在"没动过文件 → ok"之前：桌面任务通常不改文件，
-        #   不在这之前拦就会被 `if not state.change_records: return "ok"` 提前放行。
-        def _is_desktop_click(tool: str) -> bool:
-            return "desktop_click" in tool or "desktop_mouse_click" in tool
-
-        def _is_desktop_observe(tool: str) -> bool:
-            return tool == "capture_screen" or tool == "desktop_locate" or (
-                "desktop_snapshot" in tool or "desktop_find" in tool
-                or "desktop_get" in tool or "desktop_is" in tool
-                or "desktop_screenshot" in tool
-            )
-
-        click_idx = None
-        for i, ev in enumerate(state.tool_events):
-            if ev.ok and _is_desktop_click(ev.tool):
-                click_idx = i
-        if click_idx is not None:
-            after = [e for e in state.tool_events[click_idx + 1:] if _is_desktop_observe(e.tool)]
-            if not after:
-                detail = (
-                    f"调用了 desktop_click（{state.tool_events[click_idx].tool}）后，"
-                    "没有任何后续观察（截屏/快照/定位）—— 无法证明点击生效。"
-                )
-                if state.verification_retries < self.config.max_verification_retries:
-                    state.verification_retries += 1
-                    return "reject", (
-                        "[系统] 你点击了屏幕，但系统没有看到任何点击后的验证观察。\n"
-                        "桌面操作不能只凭「我点完了」判定完成。请二选一：\n"
-                        "· 用 desktop_snapshot 抓一次 UIA 树 / 用 desktop_locate 再定位一次，"
-                        "确认点击结果；\n"
-                        "· 如果点击没生效或无法验证，如实报告失败，不要写成已完成。"
-                    )
-                return "fail", detail
-
-        # 没动过文件 → 观测/汇报型任务，失败命令的结果就是交付物
-        if not state.change_records:
-            return "ok", ""
-
-        # ---- ③ 证据关口 ----
-        # 只对 repair 生效：只有"修复"才有明确可复现的原始失败场景，
-        # 拿"有没有命令成功"去要求它才有意义。实现/写测试/意图不明的任务
-        # 没有这样一个场景，强行要求只会造成无意义驳回（回归里抓到过：
-        # "写 s.py" 被连驳两次）。这类任务的完成度由计划步骤说话。
-        _ev0, _risks0 = self._verification_view(state)
-        _has_risky = any(r.get("level") in ("medium", "high") for r in _risks0)
-        evidence = _ev0
-        if state.intent == "repair" and evidence.get("grade") == "C" and not _has_risky:
-            why = "；".join(evidence.get("reasons") or []) or "证据不足"
-            missing = "；".join(evidence.get("unverified") or []) or "未说明"
-            if state.verification_retries < self.config.max_verification_retries:
-                state.verification_retries += 1
-                return "reject", (
-                    f"[系统] 虽然有命令执行成功，但证据指不回你要解决的问题（等级 C）：{why}。\n"
-                    f"还缺：{missing}。\n"
-                    "请用**能复现原始问题的那条命令**重新验证；"
-                    "如果确实无法验证，就在答复里明确写清楚为什么，不要写成已修复。"
-                )
-            return "fail", f"证据等级 C：{why}"
-
-        # ---- ④ 风险收尾确认（第四批）--------------------------------
-        # ★ 中/高风险必须经过**结构化收尾确认**才能随任务正常完成：
-        #   Agent 对风险的解释是新的证据，不是自动消除风险的凭证。
-        #   评估规则（确定性，见 _evaluate_risk_explanations）：
-        #     high                    → 一律 unresolved（违反用户约束，解释不能消除）
-        #     解释承认改变了验证条件  → unresolved（测试通过不能证明原始问题已修复）
-        #     解释与审计矛盾          → 标记矛盾并驳回，要求补充独立验证或撤销改动
-        #     解释无矛盾 + 证据 A 级  → resolved
-        #     解释无矛盾 + 证据 B 级  → unresolved（放行结束，但明确标注「未充分验证」）
-        #
-        # ★ 流程：只要还有未解决风险且重试额度未用完，就再收集一轮解释
-        #   （模型可能已补充证据、修正说法或撤销改动）；额度用完按
-        #   「未充分验证」如实收尾，绝不无限循环。
-        evidence, risks = self._verification_view(state, refresh=True)
-        risky = [r for r in risks if r.get("level") in ("medium", "high")]
-        if not risky:
-            return "ok", ""
-
-        def _summary(rs):
-            return "；".join(f"{r.get('path')}[{r.get('level')}]"
-                             for r in rs) or "（无）"
-
-        unresolved = [r for r in risky if r.get("status") != "resolved"]
-        if not unresolved:
-            return "ok", "风险收尾确认通过"
-
-        if state.risk_review_retries >= self.config.max_verification_retries:
-            return "fail", (
-                f"风险收尾确认未完成（已达重试上限）：{_summary(unresolved)}。"
-                "这些风险将作为「未解决」随任务结束披露，不视为已充分验证。"
-            )
-
-        state.risk_review_retries += 1
-        await self._risk_review_phase(state, risky)
-        unresolved = [r for r in risky if r.get("status") != "resolved"]
-        if not unresolved:
-            return "ok", "风险收尾确认通过"
-
-        highs = [r for r in unresolved if r.get("level") == "high"]
-        if highs:
-            return "fail", (
-                f"存在违反用户约束的高风险改动，不能按正常完成收尾：{_summary(highs)}。"
-                "已在审计与最终答复中作为未解决的约束违反披露。"
-            )
-
-        contradictions = [r for r in unresolved if r.get("contradiction")]
-        if contradictions:
-            return "reject", (
-                f"[系统] 以下解释与审计记录矛盾：{_summary(contradictions)}。\n"
-                "系统以审计为准。请补充独立验证（针对原始问题加测试、恢复被跳过的验证），"
-                "或撤销这些改动。"
-            )
-
-        unexplained = [r for r in unresolved if not r.get("explanation")]
-        if unexplained:
-            return "reject", (
-                f"[系统] 以下验证可信度风险还没有解释：{_summary(unexplained)}。\n"
-                "请复核这些改动是否必要、是否改变了原本要验证的条件。"
-            )
-
-        # 情况 B：解释了、没矛盾，但证据不足 → 允许结束，明确披露「未充分验证」
-        return "ok", "存在未解决的风险，将在答复中披露为「未充分验证」"
+        return await audit_gate.verification_gate(
+            state,
+            max_verification_retries=self.config.max_verification_retries,
+            risk_review_cb=self._risk_review_phase,
+            scanner=scan_tree,
+        )
 
     # ===================================================================== #
     # 风险收尾确认（第四批）
     # ===================================================================== #
-    def _verification_view(self, state: TaskState, *, refresh: bool = False):
-        try:
-            self._ensure_audit(state, refresh=refresh)
-        except Exception as exc:  # noqa: BLE001 —— 审计失败不能挡住收尾
-            log.warning("任务 %s 审计失败：%s", state.task_id, exc)
-        risks = state.risks or (state.audit or {}).get("risks") or []
-        return self._grade_now(state, risks), risks
-
     async def _risk_review_phase(self, state: TaskState, risky: list[dict[str, Any]]) -> None:
         """
         风险收尾确认：让模型对每条中/高风险给出**结构化**解释。
@@ -2976,131 +2381,18 @@ class AgentCore:
         risky: list[dict[str, Any]],
         explanations: list[Any],
     ) -> None:
-        """
-        用**确定性规则**评估解释，写回每条风险的 status/resolution。
-
-        ★ 关键：解释与审计记录矛盾时，以审计为准。
-          典型矛盾：修复任务里改了 conftest.py、命令恰好由红转绿，
-          解释却说"没有改变验证条件" —— 这在事实上不成立。
-        """
-        by_path = {}
-        for e in explanations:
-            if isinstance(e, dict) and e.get("path"):
-                by_path[_scope_norm(str(e["path"]))] = e
-        flipped = self._command_flipped(state)
-
-        for r in risky:
-            if r.get("level") not in ("medium", "high"):
-                continue
-            expl = by_path.get(_scope_norm(r.get("path", "")))
-            if expl is None:
-                r["status"] = "detected"
-                r["resolution"] = "未给出解释"
-                continue
-
-            r["status"] = "explained"
-            r["explanation"] = str(expl.get("why", ""))[:400]
-            r["contradiction"] = False      # 矛盾按轮重新判定，旧标记不携带
-            r["still_proves"] = str(expl.get("still_proves", ""))[:300]
-            r["independent_verification"] = str(expl.get("independent_verification", ""))[:300]
-            changed = bool(expl.get("changed_verification"))
-
-            # ---- 矛盾检测：解释与审计记录冲突 → 以审计为准 ----
-            contradiction = ""
-            if (not changed and r.get("level") == "medium" and state.intent == "repair"
-                    and is_test_config_path(r.get("path", "")) and flipped):
-                changed = True
-                contradiction = "解释与审计矛盾（修复任务中改了测试配置，且命令由红转绿）"
-                r["contradiction"] = True
-                r["contradiction_seen"] = True   # 历史痕迹：曾经与审计矛盾（不随轮清除）
-            r["changed_verification"] = changed
-
-            if r.get("level") == "high":
-                r["status"] = "unresolved"
-                r["resolution"] = ("违反用户约束，解释不能消除"
-                                   + (f"；{contradiction}" if contradiction else ""))
-            elif changed:
-                r["status"] = "unresolved"
-                r["resolution"] = (
-                    (contradiction + "；") if contradiction
-                    else "解释承认改变了验证条件，"
-                ) + "测试通过不能证明原始问题已修复"
-            else:
-                grade = (state.evidence or {}).get("grade")
-                if grade == "A":
-                    r["status"] = "resolved"
-                    r["resolution"] = "解释与 A 级证据一致"
-                else:
-                    r["status"] = "unresolved"
-                    r["resolution"] = f"解释尚无独立证据支持（证据等级 {grade}）"
+        audit_gate.evaluate_risk_explanations(state, risky, explanations)
 
     @staticmethod
     def _command_flipped(state: TaskState) -> bool:
-        """是否存在「同一命令由失败转为成功」且其间发生过文件改动。"""
-        fails = [c for c in state.command_history if not c.ok]
-        oks = [c for c in state.command_history if c.ok]
-        if not fails or not oks:
-            return False
-        last_fail, last_ok = fails[-1], oks[-1]
-        if (last_ok.command or "") != (last_fail.command or ""):
-            return False
-        return any(c.turn <= last_ok.turn for c in state.change_records)
+        return audit_gate.command_flipped(state)
 
     @staticmethod
     def _stamp_unverified(answer: str, detail: str) -> str:
-        """给"未经证实的结论"加机器标注：不篡改模型的话，但把证据摆在前面。
+        return audit_gate.stamp_unverified(answer, detail)
 
-        ★ 措辞要对两种情况都成立：
-          ① 模型声称"修好了"（但最后一次执行是红的）→ 提醒用户别信
-          ② 模型诚实说"修不了"（最后一条也确实红）→ 说明这确实是未完成的收尾
-          所以只说事实，不预设模型在撒谎。
-        """
-        head = (
-            f"⚠ 未通过验证：{detail}。\n"
-            "任务按「未完成」收尾。以下是模型在最后一次执行失败的情况下给出的说明：\n\n"
-        )
-        return head + (answer or "（模型没有给出正文）")
-
-    def _note_verification(self, state: TaskState, answer: str, status: Any) -> str:
-        """
-        把「意图 / 证据等级 / 验证可信度风险」附到最终答复。
-
-        ★ 为什么要分开写这三行：
-          用户最容易被"修复完成"四个字误导。这里把机器判定的事实摆在旁边：
-          这个任务被理解成什么类型、证据到哪一级、有哪些改动可能影响了验证。
-          模型自述与机器判定并列，读者自己下结论。
-        """
-        _ev, risks = self._verification_view(state)
-        if not state.intent_reasons and not state.evidence and not risks:
-            return answer
-        lines = [answer.rstrip(), "", "---", "## 机器判定（非模型自述）"]
-        lines.append(f"- 任务意图：{state.intent}（置信度 {state.intent_confidence}）")
-        ev = state.evidence or {}
-        if ev:
-            lines.append(f"- 证据等级：{ev.get('grade', '?')} —— "
-                         + ("；".join(ev.get("reasons") or []) or "无"))
-            if ev.get("unverified"):
-                lines.append(f"- 尚未验证：{'；'.join(ev['unverified'])}")
-        risky = [r for r in risks if r.get("level") in ("medium", "high")]
-        if risky:
-            unresolved = [r for r in risky if r.get("status") != "resolved"]
-            lines.append(f"- 验证可信度风险 {len(risky)} 项"
-                         + (f"（其中 {len(unresolved)} 项未解决）" if unresolved else "（均已确认合理）")
-                         + "：")
-            for r in risky[:6]:
-                line = f"  · [{r['level']}·{r.get('status', 'detected')}] {r['path']}："
-                line += "；".join(r.get("reasons") or []) or "可能影响验证可信度"
-                if r.get("resolution"):
-                    line += f" —— {r['resolution']}"
-                lines.append(line)
-            if unresolved:
-                lines.append("- ⚠ 存在未解决的风险：本任务**不能视为已充分验证**，"
-                             "请人工复核上述改动是否正当。")
-            elif status is TaskStatus.DONE:
-                lines.append("  （风险已经收尾确认：解释与验证证据一致）")
-        elif risks:
-            lines.append(f"- 文件改动 {len(risks)} 处，未发现影响验证可信度的模式")
-        return "\n".join(lines)
+    async def _note_verification(self, state: TaskState, answer: str, status: Any) -> str:
+        return await audit_gate.note_verification(state, answer, status, scanner=scan_tree)
 
     @staticmethod
     def _note_incomplete_steps(state: TaskState, answer: str) -> str:

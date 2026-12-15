@@ -13,7 +13,13 @@
  * backend/selfcheck_server.py 的 [G] 段。
  */
 import assert from "node:assert/strict";
-import { reducer, emptyStore } from "../.tmp/store.mjs";
+import {
+  reducer,
+  emptyStore,
+  mergeEvents,
+  applyEventToTask,
+  taskFromEvents,
+} from "../.tmp/store.mjs";
 
 let pass = 0;
 let fail = 0;
@@ -246,6 +252,105 @@ eq(exited.sessionMode, "read-only", "★ 退出演示模式保留权限选择");
   // 幂等：同一批历史再灌一次不会翻倍
   const again = reducer(right, { type: "APPEND_EVENT", event: thinkEv(2) });
   eq((again.events.tH ?? []).length, 3, "★ 重复回填按 seq 去重");
+}
+
+// --------------------------------------------------------------------------- //
+// P1 §3.4：高频 SSE Delta Reducer 复杂度与引用稳定性
+// --------------------------------------------------------------------------- //
+{
+  const mkEv = (seq, type = "thinking", data = { text: `d${seq}` }, turn = 1, tid = "tPerf") => ({
+    seq,
+    ts: now + seq,
+    task_id: tid,
+    turn,
+    type,
+    data,
+  });
+
+  // ---- 1. mergeEvents 快路径、去重与乱序二分插入 ----
+  const e1 = mkEv(1);
+  const e2 = mkEv(2);
+  const e4 = mkEv(4);
+  const e3 = mkEv(3);
+  const seq12 = mergeEvents([e1], [e2]);
+  eq(seq12.map((e) => e.seq), [1, 2], "★ mergeEvents 单调递增尾部追加正确");
+  const dupTail = mergeEvents(seq12, [e2]);
+  ok(dupTail === seq12, "★ mergeEvents 尾部重复 O(1) 返回原引用");
+
+  const seq124 = mergeEvents(seq12, [e4]);
+  const seq1234 = mergeEvents(seq124, [e3]);
+  eq(seq1234.map((e) => e.seq), [1, 2, 3, 4], "★ mergeEvents 乱序单条二分插入保持有序");
+  const dupMid = mergeEvents(seq1234, [mkEv(2)]);
+  ok(dupMid === seq1234, "★ mergeEvents 乱序重复返回原引用");
+
+  const batchMerged = mergeEvents([e1, e4], [mkEv(4), mkEv(3), mkEv(2), mkEv(3), mkEv(5)]);
+  eq(batchMerged.map((e) => e.seq), [1, 2, 3, 4, 5], "★ mergeEvents 批量合并含批内重复与乱序正确去重排序");
+
+  // ---- 2. applyEventToTask 与 taskFromEvents 等价性及引用稳定性 ----
+  const baseTask = task("tPerf", "s1", "性能压测");
+  baseTask.turn = 1;
+  const tAfterThink = applyEventToTask(baseTask, mkEv(10, "thinking", { text: "tok" }, 1));
+  ok(tAfterThink === baseTask, "★ 同轮 thinking delta 不改变 Task 引用");
+
+  const stream = [
+    mkEv(1, "thinking", { text: "a" }, 1),
+    mkEv(2, "approval.request", { approval_id: "ap1" }, 1),
+    mkEv(3, "approval.decision", { approval_id: "ap1", status: "approved" }, 2),
+    mkEv(4, "final_answer", { text: "阶段结论" }, 2),
+    mkEv(5, "task.end", { status: "done", reason: "agent_done", answer: "最终答案" }, 2),
+  ];
+  let incTask = baseTask;
+  for (const ev of stream) incTask = applyEventToTask(incTask, ev);
+  const fullTask = taskFromEvents(baseTask, stream);
+  eq(incTask, fullTask, "★ applyEventToTask 增量序列与 taskFromEvents 全量重放完全一致");
+
+  // ---- 3. reducer APPEND_EVENT：引用稳定 / 乱序回退 / 3000 条高压耗时 ----
+  let st = reducer(emptyStore(), {
+    type: "START_TASK",
+    task: task("tPerf", "s1", "压测"),
+    userMessage: userMsg("uPerf", "s1", "tPerf", "压测"),
+  });
+  st = reducer(st, { type: "APPEND_EVENT", event: mkEv(1, "thinking", { text: "start" }, 1) });
+  const tasksRefBeforeDelta = st.tasks;
+  st = reducer(st, { type: "APPEND_EVENT", event: mkEv(2, "thinking", { text: "delta" }, 1) });
+  ok(st.tasks === tasksRefBeforeDelta, "★ 同轮高频 thinking delta 保持 state.tasks 引用稳定");
+
+  // 乱序回退：先到 seq=5 approval.decision，后到 seq=3 approval.request
+  let stOop = reducer(emptyStore(), {
+    type: "START_TASK",
+    task: task("tOop", "s1", "乱序"),
+    userMessage: userMsg("uOop", "s1", "tOop", "乱序"),
+  });
+  stOop = reducer(stOop, {
+    type: "APPEND_EVENT",
+    event: mkEv(5, "approval.decision", { approval_id: "ap_oop", status: "approved" }, 1, "tOop"),
+  });
+  stOop = reducer(stOop, {
+    type: "APPEND_EVENT",
+    event: mkEv(3, "approval.request", { approval_id: "ap_oop" }, 1, "tOop"),
+  });
+  eq(stOop.events.tOop.map((e) => e.seq), [3, 5], "乱序审批事件按 seq 排好");
+  eq(stOop.tasks.tOop.status, "running", "★ 乱序补发走 taskFromEvents 回退，最终状态仍为 running");
+
+  // 高频 3,000 条递增 delta 压测
+  let stStress = reducer(emptyStore(), {
+    type: "START_TASK",
+    task: task("t3k", "s1", "3000条delta"),
+    userMessage: userMsg("u3k", "s1", "t3k", "3000条delta"),
+  });
+  const t0 = performance.now();
+  for (let i = 1; i <= 3000; i += 1) {
+    stStress = reducer(stStress, {
+      type: "APPEND_EVENT",
+      event: mkEv(i, "thinking", { text: `chunk-${i}` }, 1, "t3k"),
+    });
+  }
+  const elapsedMs = performance.now() - t0;
+  const ev3k = stStress.events.t3k ?? [];
+  ok(
+    ev3k.length === 3000 && ev3k[0].seq === 1 && ev3k[2999].seq === 3000 && elapsedMs < 500,
+    `★ 3000 条高频递增 APPEND_EVENT 用时 ${elapsedMs.toFixed(1)}ms (< 500ms)`,
+  );
 }
 
 console.log(`\n结果：${pass}/${pass + fail} 通过`);

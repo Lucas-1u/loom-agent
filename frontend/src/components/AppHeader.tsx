@@ -1,6 +1,7 @@
 import type { ConnectionState, ViewMode } from "../types/chat";
 import type { PermissionModeData, SessionMode } from "../types/events";
 import type { TokenUsage } from "../features/session/store";
+import type { LlmSettings } from "../services/api";
 import { ViewSwitcher } from "./ViewSwitcher";
 
 /** token 数的人类可读格式：≥1M 用 M，≥1000 用 k，否则原样 */
@@ -10,28 +11,12 @@ function fmtTokens(n: number): string {
   return String(n);
 }
 
-/**
- * 已知但**未接入**的模型（仅作占位展示）。
- *
- * ★ M5 之后修过一次"假装能切模型"的问题：
- *   原来这里是一份写死的候选列表，跟后端 `.env` 里真正在跑的模型毫无关系 ——
- *   `/api/health` 返回 `spark-x2.6`，但 `<select>` 的 options 里没有它，
- *   浏览器只能把显示回落到列表第一项，于是界面永远显示一个"老模型"。
- *   更糟的是 `onModelChange` 只改前端 state，后端 scheduler 用的是启动时
- *   按 `cfg.model` 建好的 adapter —— 选了也不生效。
- *
- * 现在的约定：
- *   · 第一项永远是 `/api/health` 返回的**真实模型**，标注「后端配置」；
- *   · 其余候选保持 disabled，明确是"未接入"，不给"能切换"的错觉；
- *   · 等后端支持按任务指定模型后，再把 disabled 去掉（见 docs 的后续事项）。
- */
-const KNOWN_MODELS = ["qwen3.7-plus", "qwen3.7-max", "deepseek-chat"];
-
 export function AppHeader({
   viewMode,
   onViewChange,
   model,
-  onModelChange,
+  llm,
+  onOpenSettings,
   connection,
   demo,
   sessionMode,
@@ -40,8 +25,12 @@ export function AppHeader({
 }: {
   viewMode: ViewMode;
   onViewChange: (m: ViewMode) => void;
+  /** 后端**当前**在用的模型（来自 /api/health，只读展示） */
   model: string;
-  onModelChange: (m: string) => void;
+  /** 运行时模型配置；null = 还没拉到 / 后端没启用 */
+  llm: LlmSettings | null;
+  /** 打开「模型配置」面板 */
+  onOpenSettings: () => void;
   connection: ConnectionState;
   demo: boolean;
   sessionMode: SessionMode;
@@ -53,7 +42,6 @@ export function AppHeader({
   // 真实模型可能为空（演示 / 未连接），此时不伪造一个模型名
   const active = (model || "").trim();
   const hasReal = active !== "" && active !== "—" && active !== "演示";
-  const placeholders = KNOWN_MODELS.filter((m) => m !== active);
   return (
     <header className="flex h-14 shrink-0 items-center gap-4 border-b border-ink-700 bg-ink-900 px-4">
       {/* ---- 左：品牌 ---- */}
@@ -72,35 +60,93 @@ export function AppHeader({
         <ViewSwitcher mode={viewMode} onChange={onViewChange} />
       </div>
 
-      {/* ---- 右：token / 权限模式 / 模型 / 状态 ---- */}
+      {/* ---- 右：token / 权限模式 / 模型 / 状态 / 设置 ---- */}
       <div className="flex shrink-0 items-center gap-3">
         <UsageBadge usage={usage} />
         <PermissionBadge sessionMode={sessionMode} taskMode={taskMode} demo={demo} />
-        <label className="flex items-center gap-1.5 text-[11px] text-slate-500">
-          <span className="hidden xl:inline">模型</span>
-          <select
-            value={active}
-            onChange={(e) => onModelChange(e.target.value)}
-            title="当前模型由后端配置（.env 的 provider/model）决定；灰色项尚未接入，选中也不会改变实际调用。"
-            className="cursor-pointer rounded-md border border-ink-700 bg-ink-850 px-2 py-1 text-[12px] text-slate-200 outline-none transition-colors hover:border-ink-600 focus:border-tone-cyan/50"
-          >
-            {hasReal ? (
-              <option value={active}>{active}（后端配置）</option>
-            ) : (
-              // 演示 / 离线时不伪造模型名，如实显示当前状态
-              <option value={active}>{active || "未连接"}</option>
-            )}
-            {placeholders.map((m) => (
-              <option key={m} value={m} disabled>
-                {m}（未接入）
-              </option>
-            ))}
-          </select>
-        </label>
-
+        <ModelBadge active={active} hasReal={hasReal} llm={llm} onOpen={onOpenSettings} />
         <StatusBadge demo={demo} connection={connection} />
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          title="模型配置：供应商 / 地址 / API Key / 模型"
+          aria-label="模型配置"
+          className="rounded-md border border-ink-700 bg-ink-850 p-1.5 text-slate-400 transition-colors hover:border-ink-600 hover:text-slate-100"
+        >
+          <GearIcon />
+        </button>
       </div>
     </header>
+  );
+}
+
+/**
+ * 模型徽标（右上角，2026-12-13 重做）
+ *
+ * ★ 上一版的教训（写在原注释里，这里保留结论）：
+ *   原来是一个写死候选列表的 `<select>`，跟后端真正在跑的模型无关；
+ *   `/api/health` 回 `spark-x2.6`，选项里却没有它 → 浏览器回落到第一项，
+ *   界面永远显示"老模型"；而且 `onModelChange` 只改前端 state，后端
+ *   scheduler 用的是启动时建好的 adapter —— **选了也不生效**。
+ *
+ * ★ 现在：它只**展示**（当前后端在用的模型），不假装能切。
+ *   真正的切换在输入框右下角（`TaskComposer`）—— 那里选的是"下一个任务
+ *   用哪个模型"，后端会真的按这个模型建 adapter。两处职责分开，就不会再
+ *   出现"界面上切了、实际没变"的错觉。
+ * ★ 没配 key 时给一个红点：这是"填了自己的 key 却没生效"最常见的现场。
+ */
+function ModelBadge({
+  active,
+  hasReal,
+  llm,
+  onOpen,
+}: {
+  active: string;
+  hasReal: boolean;
+  llm: LlmSettings | null;
+  onOpen: () => void;
+}) {
+  const keyMissing = !!llm && !llm.api_key_set && !llm.presets.find((p) => p.id === llm.provider)?.key_optional;
+  const label = hasReal ? active : active || "未连接";
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      title={
+        llm
+          ? `当前模型（后端配置）：${llm.provider} / ${llm.model}\n地址：${llm.base_url}\n点此修改供应商 / 地址 / API Key`
+          : "点此配置供应商与 API Key"
+      }
+      className="flex max-w-[240px] items-center gap-1.5 rounded-md border border-ink-700 bg-ink-850 px-2 py-1 text-[12px] text-slate-200 transition-colors hover:border-ink-600"
+    >
+      <span className="hidden text-[11px] text-slate-500 xl:inline">模型</span>
+      <span className="truncate font-mono">{label}</span>
+      {keyMissing && (
+        <span
+          className="h-1.5 w-1.5 shrink-0 rounded-full bg-tone-red"
+          title="还没有填写 API Key"
+        />
+      )}
+    </button>
+  );
+}
+
+function GearIcon() {
+  return (
+    <svg
+      width="15"
+      height="15"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+    </svg>
   );
 }
 

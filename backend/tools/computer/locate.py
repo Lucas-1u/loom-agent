@@ -28,7 +28,7 @@ from ..base import ErrorKind, Tool, ToolContext, ToolResult, timed
 from ..readonly.capture_screen import make as make_capture
 from ..readonly.vision_query import SYSTEM_PROMPT
 from ...agent.state import RiskLevel
-from ...models.vision import VisionConfig, VisionError, describe_image
+from ...models.vision import VisionConfig, VisionConfigSource, VisionError, describe_image, resolve_vision_config
 
 
 _COORD_RE = re.compile(r'"x"\s*:\s*(\d{1,4})\s*,\s*"y"\s*:\s*(\d{1,4})', re.IGNORECASE)
@@ -151,8 +151,11 @@ class DesktopLocateTool(Tool):
     }
     risk = RiskLevel.READ
 
-    def __init__(self, config: VisionConfig) -> None:
+    def __init__(self, config: VisionConfigSource) -> None:
         self.config = config
+
+    def _resolve_config(self) -> VisionConfig:
+        return resolve_vision_config(self.config) or VisionConfig()
 
     def validate_args(self, args: dict[str, Any]) -> str:
         err = super().validate_args(args)
@@ -223,11 +226,11 @@ class DesktopLocateTool(Tool):
             )
 
             try:
-                reply = await describe_image(self.config, send_bytes, prompt, system=SYSTEM_PROMPT)
+                reply = await describe_image(self._resolve_config(), send_bytes, prompt, system=SYSTEM_PROMPT)
             except VisionError as exc:
                 return ToolResult.failure(
                     self.name, ErrorKind.EXECUTION_ERROR, str(exc),
-                    hint="视觉调用失败：检查 LOOM_VISION_MODEL 配置与额度。",
+                    hint="视觉调用失败：请在「模型配置」开启主模型视觉（main_vision），或检查 LOOM_VISION_MODEL 配置与额度。",
                 )
 
             coords = _parse_coords(reply.text)
@@ -282,8 +285,10 @@ class DesktopLocateTool(Tool):
             return ToolResult.success(self.name, summary, data=data, duration_ms=t.ms)
 
 
-def make(config: VisionConfig):
-    """工厂：vision 配置可用才注册 desktop_locate。"""
-    if not config.usable:
+def make(config: VisionConfigSource):
+    """工厂：vision 配置可用（或动态回调）才注册 desktop_locate。"""
+    if callable(config):
+        return DesktopLocateTool(config)
+    if not getattr(config, "usable", False):
         return None
     return DesktopLocateTool(config)
