@@ -1,203 +1,190 @@
+English | [简体中文](README.zh-CN.md)
+
 # Loom Agent
 
-**一个跑在自己电脑上的 Coding Agent 运行时。**
+**A local-first Coding Agent runtime built for transparency, safety, and control.**
 
-给它一句话，它会自己规划、查项目、调工具、改文件、跑命令、验证结果，最后给一份**带证据**的答案。
+Give Loom a goal and it plans, inspects your codebase, invokes tools, edits files, runs commands in isolation, verifies evidence, and returns an **evidence-backed** answer.
 
-- 手写 Agent 循环，不依赖编排框架（LangGraph 只作为可选引擎）
-- 25 种事件类型贯穿全程，每一步都可回放、可审计
-- 离线优先：没有 API Key 也能跑演示，没有网络不影响核心逻辑
-
----
-
-## 它能做什么
-
-### 执行
-
-| 能力 | 说明 |
-|---|---|
-| **双引擎** | 默认 **Graph**（LangGraph 编译的状态图），**Legacy** 手写循环保留为显式兜底；切换引擎不改任何上层契约 |
-| **三段式流程** | Plan（拆步骤）→ Act（调工具）→ Reflect（自评）；反思可触发重新规划 |
-| **意图识别** | 区分 diagnostic / repair / implementation / test_authoring 等，不同意图走不同门禁 |
-| **风险审查** | 执行前评估动作风险等级，越权操作在 Policy 层拦下 |
-| **证据分级** | 模型声称 vs 实测输出分开记账，没验证过的结论不许写成已完成 |
-| **计划真值** | 步骤状态必须与实际动作对应，防止"计划说做完了但什么都没改" |
-| **预算** | 轮次 / 秒数 / 工具调用数 / 同调用重复次数四维限制；仍在推进时允许有界续期一次 |
-| **反循环** | 零进展检测、重复调用熔断、软熔断与硬熔断两道闸 |
-
-### 权限与隔离
-
-四种会话权限模式，**服务端按模式切换工具注册表**，不是提示词里说一句：
-
-| 模式 | 能做什么 |
-|---|---|
-| `read-only` | 只能看：写/执行类工具根本不注册 |
-| `workspace-write` | 可改工作区内文件、可跑命令 |
-| `full-access` | 不受工作区写限制 |
-| `desktop` | 额外开放桌面操控（截屏、定位、点击、输入） |
-
-配套的安全边界：
-
-- `run_command` 的**唯一出口是 Docker 容器**，宿主机不直接执行
-- 路径白名单 / 黑名单，越界在 Policy 层直接拒绝
-- 删除文件强制先备份，备份失败则拒绝删除
-- 可选 **Windows ACL 受限令牌沙箱**（`LOOM_ACL_MODE`）
-- 所有写操作留 `ChangeRecord`（前后 hash、增删行数、备份位置）
-
-### 工具
-
-| 分类 | 工具 |
-|---|---|
-| 文件 | `read_file` `list_files` `write_file` `edit_file`（行号锚定）`delete_file`（删前备份） |
-| 命令 | `run_command`（Docker 沙箱）、`terminal`（宿主机 shell，需相应权限模式） |
-| 桌面 | `capture_screen` `vision_query` `desktop_locate` `desktop_click` `desktop_type`（经 MCP） |
-| 检索 | `web_search`（DeepSeek Search）、`search_docs`（项目知识索引） |
-| 协作 | `ask_user`（结构化提问，支持超时后补答）、`spawn_subtask`、`spawn_parallel`、`session_history` |
-| 技能 | `load_skill`（三级渐进披露：目录 → 正文 → 附带文件） |
-| MCP | 官方 SDK 接入，单 Server 常驻连接，实测挂载 **67** 个外部工具 |
-
-### 上下文管理
-
-- **压缩**：超阈值时把早期轮次摘要化，保留最近 N 轮完整内容
-- **工具结果修剪**：只保留最近几条完整返回，更早的压成"开头 + 截断标记"
-- **读取复用**：同文件同 hash 折叠成标记，不重复贴全文
-- **图像引用**：截图以**引用**（路径 + 描述）进出上下文，不内联 base64；超出保留张数的自动卸载成文本占位符，原文件仍可按路径再读
-- **Token 计量**：直接采用 Provider 返回的 `usage`（精确值，不估算），按调用与任务两级累计
-
-### 持久化与恢复
-
-| 能力 | 说明 |
-|---|---|
-| **三层落盘** | 消息历史 / 状态快照 / 事件流，各自独立、跨重启可读 |
-| **事件回放** | 按任务、按类型、按轮次切片回放；导出导入格式稳定 |
-| **会话投影** | 从事件流派生的一行汇总，可随时删表重建，重建后逐行一致 |
-| **断点恢复** | Checkpoint 记录状态快照，配合消息历史把中断的任务接回来；恢复前做缺口检查，工具执行到一半的现场拒绝恢复（避免重复副作用） |
-| **会话管理** | 删除会话两级可选：只清库 / 连"本会话创建且未被改动过"的文件一起删（删前自动备份） |
-
-### 界面
-
-| 入口 | 内容 |
-|---|---|
-| 主应用 | 聊天视图 + 执行流视图；顶部实时显示当前任务 token；侧栏按工作目录分组会话 |
-| 图表预览 | 回复里的 `html` / `svg` 代码块可一键在沙箱 iframe 里渲染（默认不执行，点了才跑） |
-| 任务树 | 父子任务可视化，含状态、耗时、阻断关系 |
-| 统计页 | 任务量、成功率、token、LLM/工具墙钟分解、首 token 延迟、每日趋势（7/30/90 天） |
-| 桌面壳 | Tauri 2 打包，可复用已运行的后端，原生目录选择 |
+- Handcrafted agent loop paired with an optional compiled **LangGraph** state graph (default)
+- **25 structured event types** across the full execution lifecycle for real-time streaming, replay, and auditing
+- **Unified Thinking & Multimodal Vision** + **Runtime Model Switching**: connect any OpenAI-compatible provider or local gateway, switch models & vision capability live in memory without touching `.env`
+- **Offline-first verification**: comprehensive deterministic self-check suites without spending API tokens
 
 ---
 
-## 快速开始
+## Key Capabilities
 
-### 环境
+### Execution & Performance
+
+| Feature | Description |
+|---|---|
+| **Dual Orchestrator** | **Graph** engine (compiled LangGraph, default) and **Legacy** loop share `AgentCore._pre_turn_check` with identical event/state contracts |
+| **Fast-Path & On-Demand Reflect** | `LOOM_FAST_PATH=1` resolves lightweight conversational queries in a **single model call** (skipping full tree scans, RAG, planning, and audit footers); `LOOM_REFLECT_MODE=auto` triggers reflection only on consecutive errors, tight remaining budget, or every *N* turns |
+| **Plan → Act → Reflect** | Structured step planning, tool execution, and adaptive re-planning on blockers |
+| **Intent & Evidence Gates** | Classifies intent (`chat`, `diagnostic`, `repair`, `implementation`, `test_authoring`) and enforces `audit_gate` verification checks before marking work `done` |
+| **4-D Budgets & Anti-Looping** | Bounds turns, wall-clock seconds, tool calls, and identical call repeats, with single-shot bounded extensions on active progress plus zero-progress circuit breakers |
+
+### Unified Thinking & Multimodal Vision + Runtime Model Settings
+
+| Feature | Description |
+|---|---|
+| **In-Memory Model Settings UI** | Switch providers (**Magpie local gateway**, Bailian/Qwen, DeepSeek, Xfyun MaaS, or any custom OpenAI-compatible endpoint), Base URL, API Key, model name, and **`main_vision`** live via `GET/PUT /api/settings/llm` — takes effect on the **next task** without storing keys on disk or echoing secrets |
+| **Unified Vision Pipeline (`main_vision`)** | When enabled, screenshots from `capture_screen` and local images from `view_image` flow directly into the main model context via path-based `ImageRef`; `desktop_locate` automatically reuses the active main model |
+| **Standalone VLM Override** | Still supports explicit `LOOM_VISION_MODEL` + `LOOM_VISION_API_KEY` (or `BAILIAN_API_KEY`) override when pairing a text-only reasoning model with a separate vision model; includes `dev/probe_vision_input.py` to test multimodal compatibility on any endpoint |
+| **Streaming Resilience** | Requests `stream_options.include_usage` by default with automatic memory-cached 400 fallback for unsupported endpoints, stream-open retries, and ordered candidate rotation (`LOOM_MODELS`) |
+
+### Permissions & Security Boundaries
+
+Four session modes enforced **server-side by filtering the tool registry**, not prompt instructions alone:
+
+| Mode | Scope |
+|---|---|
+| `read-only` | Read-only registry (`write`, `exec`, and desktop-control mutation tools are absent; `view_image`, `capture_screen`, `search_docs`, etc. remain available) |
+| `workspace-write` | Read/write inside the workspace and sandboxed commands; desktop tools stripped |
+| `full-access` | Lifts workspace write restrictions |
+| `desktop` | Enables full desktop automation (`capture_screen`, UIA tree tools via MCP, `desktop_locate`, click/type) with dedicated desktop budgets |
+
+Additional safeguards:
+
+- **Subtask Isolation**: `spawn_subtask` / `spawn_parallel` inherit the parent's `session_mode`, `forbidden_paths`, intersected `allowed_paths` (cannot widen parent scope), runtime model adapter, and live `main_vision` setting
+- **Sandboxed Execution & Path Safety**: `run_command` executes exclusively inside Docker; paths are checked with `os.path.realpath` against traversal and symlink escapes; automatic pre-edit/pre-delete backups; optional Windows ACL restricted tokens (`LOOM_ACL_MODE`)
+- **Hardened Local HTTP Boundary**: strict anchored origin regex (`localhost` / `127.0.0.1` / `tauri.localhost`) on CORS plus optional `LOOM_API_TOKEN` Bearer auth (automatically generated via OS CSPRNG and injected by the Tauri 2 launcher)
+
+### Tools
+
+| Category | Tools |
+|---|---|
+| Files & Images | `read_file`, `list_files`, `write_file`, `edit_file` (line & hash anchored), `delete_file` (auto-backup), `view_image` (read-only workspace image loader) |
+| Execution | `run_command` (Docker sandbox), `terminal` (host shell, gated by mode) |
+| Desktop & Vision | `capture_screen`, `desktop_locate` (scale-aware coordinate locator reusing unified or override VLM), `vision_look`, `desktop_click`, `desktop_type` (via MCP) |
+| Search & History | `search_docs` (SQLite FTS5 BM25 + optional local ONNX vector hybrid RRF), `web_search` (per-task toggle), `session_history` |
+| Collaboration & Skills | `ask_user`, `spawn_subtask`, `spawn_parallel`, `load_skill` (3-stage progressive disclosure) |
+| MCP | Official MCP SDK persistent client (tested with `agent-desktop`, SolidWorks MCP, etc.) |
+
+### Context & Persistence
+
+- **KV Prompt Cache Friendly Layout**: strict stable-to-volatile ordering (`system → goal → knowledge → append-only history → dynamic (plan + progress) → phase_hint`) without sliding-window prefix mutations between turns
+- **Token & Context Hygiene**: disk spill storage, head/tail pruning for oversized tool outputs, hash-based file read reuse, and `ImageRef` lazy image loading/offloading (keeps most recent images, replaces older ones with disk path placeholders)
+- **3-Tier Persistence & Branching**: separate SQLite storage for message history, `TaskState` snapshots, and event logs; incremental session projections; worker-thread file auditing; **session branching** from safe turn boundaries (with abandoned-path summaries and SVG branch tree visualization); checkpoint crash recovery
+
+### UI & Desktop App
+
+- **Web UI**: Chat + Execution Flow views, live token counter, runtime Model Settings dialog, workspace-grouped sessions & branch tree, and $O(1)$ incremental SSE event merging
+- **Previews & Analytics**: sandboxed on-demand `html` / `svg` preview iframes, interactive parent-child task tree, and telemetry stats (success rate, tokens, LLM vs. tool wall clock, TTFT, multi-day trends)
+- **Desktop Shell**: Tauri 2 wrapper with native folder picker, backend reuse, and automatic local API token injection
+
+---
+
+## Quick Start
+
+### Prerequisites
 
 - Python 3.11+
-- Node 18+
-- （可选）Docker Desktop —— `run_command` 需要
+- Node.js 18+
+- *(Optional)* Docker Desktop (required for `run_command`)
 
-### 安装
+### Installation
 
 ```bash
 git clone https://github.com/Lucas-1u/loom-agent.git
 cd loom-agent
 
 python -m venv .venv
-./.venv/Scripts/activate        # Windows
+./.venv/Scripts/activate        # Windows PowerShell / CMD
 # source .venv/bin/activate     # macOS / Linux
 pip install -r requirements.txt
 
 cd frontend && npm install && cd ..
 ```
 
-### 配置
+### Configuration
 
-复制 `.env.example` 为 `.env`，填入模型凭据：
+Copy `.env.example` to `.env` and configure any OpenAI-compatible provider or local gateway (or launch directly and configure everything in the UI's top-right **Model Settings** dialog):
 
 ```ini
-LOOM_MODEL=your-model
-LOOM_BASE_URL=https://your-endpoint/v1
-LOOM_API_KEY=sk-xxx
+LOOM_DEFAULT_MODEL=magpie        # magpie | bailian | deepseek | xfyun | custom
+LOOM_MODEL=auto/deepseek-v4.1-flash
+LOOM_MAIN_VISION=1               # 1 for multimodal main models, 0 for text-only
 ```
 
-支持任何 OpenAI 兼容端点（讯飞 MaaS / 阿里百炼 / DeepSeek / 本地 vLLM 均可）。
+> **Demo-ready**: without an API key, the frontend gracefully runs in Demo Mode with built-in sample data.
 
-> 不配也能跑：未设置 Key 时前端提供**演示模式**，用内置数据走完整个界面。
-
-### 运行
+### Running Locally
 
 ```bash
-# 后端（默认 8765）
+# 1. Start backend (default: http://127.0.0.1:8765)
 python -m backend.server
 
-# 前端（默认 5173）
+# 2. Start frontend dev server (default: http://localhost:5173)
 cd frontend && npm run dev
 ```
 
-打开 http://localhost:5173 ，新建会话 → 输入任务 → 看它干活。
+Open `http://localhost:5173`, pick a workspace, and submit a task.
 
-### 自检
+### Vision Probe & Offline Verification
 
 ```bash
-./.venv/Scripts/python.exe -m backend.selfcheck_agent    # Agent 全链路
-./.venv/Scripts/python.exe -m backend.selfcheck_server   # 服务端 / 持久化 / 统计
-./.venv/Scripts/python.exe -m backend.selfcheck_p1       # 编排与工具
-./.venv/Scripts/python.exe -m backend.selfcheck_p2       # 模型层
-./.venv/Scripts/python.exe -m backend.selfcheck_sandbox  # 沙箱
-./.venv/Scripts/python.exe -m backend.selfcheck_mcp      # MCP
-cd frontend && npm run test:events                       # 事件契约一致性
+# Probe whether your active .env model endpoint accepts image_url multimodal input
+./.venv/Scripts/python.exe -u dev/probe_vision_input.py
+
+# Offline backend verification suites (no API key or network needed)
+./.venv/Scripts/python.exe -u -m backend.selfcheck_agent
+./.venv/Scripts/python.exe -u -m backend.selfcheck_server
+./.venv/Scripts/python.exe -u -m backend.selfcheck_p1
+./.venv/Scripts/python.exe -u -m backend.selfcheck_p2
+./.venv/Scripts/python.exe -u -m backend.selfcheck_rag
+./.venv/Scripts/python.exe -u -m backend.selfcheck_cli
+./.venv/Scripts/python.exe -u -m backend.selfcheck_spawn_parallel
+
+# Frontend tests, typecheck, bundle & lint
+cd frontend
+npm run test:session
+npm run test:events
+npm run build
+npm run lint
 ```
 
 ---
 
-## 架构
+## Architecture
 
-```
-frontend/           React + Vite + Tailwind；SSE 自行解析帧
+```text
+frontend/                    React + Vite + Tailwind; custom SSE parser, O(1) event reducer & branch tree
+src-tauri/                   Tauri 2 desktop shell (OS CSPRNG token injection & backend lifecycle)
 backend/
-  server/           FastAPI + 事件总线 + 调度器 + SQLite
-    store.py          任务 / 会话 / 事件 / 投影
-    runtime.py        单任务生命周期
-    scheduler.py      并发调度、权限模式、预算覆盖
-  agent/            Agent 内核（不依赖 server）
-    core.py           Agent 循环（legacy）
-    graph_engine.py   状态图引擎（默认）
-    context.py        上下文构建、压缩、图像卸载
-    policy.py         权限与风险关卡
-    checkpoint/       快照保存与恢复判定
-  tools/            工具实现（不依赖 agent）
-  models/           模型适配（OpenAI 兼容 + 流式解析）
-  events.py         事件契约（25 种类型）
-  history/          历史查询与统计（只读叶子模块）
+  config.py                  Centralized settings, single-source MODEL_PRESETS, version/phase metadata
+  events.py                  25 event types (zero internal dependencies)
+  server/
+    app.py                   FastAPI routes, anchored CORS & optional Bearer auth middleware
+    llm_settings.py          In-memory runtime model settings, adapter cache & unified vision resolver
+    scheduler.py             Concurrency scheduler, per-task mode/vision registry filtering & branching
+    runtime.py               Single-task lifecycle & ordered persistence
+    store.py                 SQLite 3-tier persistence & incremental session projections
+  agent/                     Agent core (AST-guarded: never imports server/)
+    core.py                  Main loop & shared policy/checkpoint hooks
+    graph_engine.py          Default compiled LangGraph orchestrator
+    context.py               KV-cache-friendly ContextBuilder, TurnBuilder & ImageRef offloading
+    audit_gate.py            Worker-thread change auditing & verification/risk gates
+    read_cache.py            Read index & same-hash read reuse
+    rag_coordinator.py       Prefetch, plan-time retrieval & citation tracking
+    compaction.py            Spill & checkpoint compaction
+    subtask.py               Subtask spawner with scope/mode/model/vision isolation
+    checkpoint/              Snapshot storage & gap-checked resume validator
+  tools/                     Leaf tool layer (zero dependencies on agent/ or server/)
+    readonly/                read_file, list_files, capture_screen, view_image, search_docs, web_search
+    mutating/                write_file, edit_file, delete_file, spawn_subtask, spawn_parallel
+    computer/                desktop_locate (reuses main or override VLM), desktop_click_at
+    registry.py              Tool registry, readonly_view() & without() filtering
+  models/                    OpenAI-compatible adapter, streaming fallback & VisionConfig client
+  history/ & rag/ & mcp/     Read-only replay/stats, FTS5+ONNX hybrid RAG, persistent MCP client
+dev/                         Endpoint probe scripts (e.g., probe_vision_input.py)
 ```
 
-依赖方向单向：`server → agent → tools`。`agent` 不 import `server`，`events.py` 不 import 项目模块。
-
-**State ≠ 聊天记录**：`TaskState` 是唯一真相，消息由 `ContextBuilder` 从 State + 历史单向派生。
+**Strict one-way dependency invariant**: `server → agent → tools`. `TaskState` is the single source of truth; `ContextBuilder` derives model messages unidirectionally from state and turn history.
 
 ---
 
-## 文档
+## License
 
-`docs/` 下按功能编号，每篇是完整的验收报告（问题 / 设计与取舍 / 改动清单 / 实测数据 / 已知局限）：
-
-| 主题 | 文档 |
-|---|---|
-| 权限模式与沙箱 | `26` `27` `29` `30` |
-| Computer Use / MCP | `31` |
-| ask_user | `32` `37` |
-| 联网搜索 | `34` |
-| Checkpoint 自动恢复 | `35` |
-| SSE 协议 | `36` |
-| Skill 机制 | `38` |
-| 持久化三层 | `39` |
-| 会话历史查询 | `40` |
-| Token 计量 | `41` |
-| 删除会话 | `42` |
-| 墙钟时间分解 | `43` |
-| 图像块卸载 | `44` |
-| 沙箱预览 HTML/SVG | `45` |
-
----
-
-## 许可
-
-MIT
+[MIT](LICENSE)
