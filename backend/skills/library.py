@@ -28,6 +28,7 @@ Skill 机制本体（对应 DSH `dsh-skill`）
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,7 +41,10 @@ CATALOG_MAX_CHARS = 4_000
 MAX_FILE_CHARS = 12_000
 
 #: 正文里的路径占位符。从别的宿主搬来的技能基本跑不出这几种写法。
-ROOT_TOKENS = ("${SKILL_DIR}", "$SKILL_DIR", "<SKILL_ROOT>", "{{SKILL_DIR}}")
+ROOT_TOKENS = ("${SKILL_DIR}", "$SKILL_DIR", "<SKILL_ROOT>", "{{SKILL_DIR}}", "{baseDir}")
+
+#: 任务目标开头的显式 `/skill-name` 语法
+_SLASH_SKILL_RE = re.compile(r"^/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?=\s|$)")
 
 
 @dataclass
@@ -59,6 +63,11 @@ def expand_root_tokens(text: str, root: str) -> str:
     for token in ROOT_TOKENS:
         if token in text:
             text = text.replace(token, norm)
+    # 兼容直接写裸 `SKILL_DIR/...` 的外部技能（如 solidworks-automation）
+    if "SKILL_DIR/" in text:
+        text = text.replace("SKILL_DIR/", f"{norm}/")
+    if "SKILL_DIR\\" in text:
+        text = text.replace("SKILL_DIR\\", f"{norm}/")
     return text
 
 
@@ -149,6 +158,9 @@ class SkillLibrary:
         user_dir = str(getattr(cfg, "user_dir", "") or "")
         if user_dir:
             roots.append(ResolvedRoot(os.path.expanduser(user_dir), "用户级"))
+        for shared in list(getattr(cfg, "shared_dirs", []) or []):
+            if str(shared).strip():
+                roots.append(ResolvedRoot(os.path.expanduser(str(shared).strip()), "共享级"))
         for extra in list(getattr(cfg, "dirs", []) or []):
             if str(extra).strip():
                 roots.append(ResolvedRoot(os.path.expanduser(str(extra).strip()), "自定义"))
@@ -276,6 +288,36 @@ def render_skill(skill: Skill) -> str:
         head.append("附带文件：无")
     body = expand_root_tokens(skill.body, skill.root)
     return "\n".join(head) + "\n\n──── 正文 ────\n" + body
+
+
+def parse_slash_skills(goal: str, library: SkillLibrary | None) -> tuple[list[Skill], str]:
+    """解析任务开头连续的 `/skill-name` 选择，返回 `(命中的技能列表, 去除前缀后的正文)`。"""
+    if not goal or library is None or not library.skills:
+        return [], (goal or "").strip()
+
+    lower_map = {k.lower(): k for k in library.skills}
+    matched: list[Skill] = []
+    seen: set[str] = set()
+    rest = goal.lstrip()
+
+    while True:
+        m = _SLASH_SKILL_RE.match(rest)
+        if not m:
+            break
+        raw_name = m.group(1)
+        skill = library.get(raw_name)
+        if skill is None:
+            canon = lower_map.get(raw_name.lower())
+            if canon:
+                skill = library.get(canon)
+        if skill is None:
+            break
+        if skill.name not in seen:
+            seen.add(skill.name)
+            matched.append(skill)
+        rest = rest[m.end():].lstrip()
+
+    return matched, rest
 
 
 def render_skill_file(skill: Skill, rel: str, text: str) -> str:

@@ -48,6 +48,8 @@ export default function App() {
   const [banner, setBanner] = useState<string>("");
   /** 模型配置面板是否打开（右上角齿轮 / 「填 Key」快捷入口） */
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** 当前工作区可用技能（供输入框 `/` 斜杠选择） */
+  const [skills, setSkills] = useState<api.SkillItem[]>([]);
 
   // ------------------------------------------------------------------ //
   // 派生
@@ -178,6 +180,28 @@ export default function App() {
 
     return close;
   }, [state.mode, dispatch]);
+
+  // ------------------------------------------------------------------ //
+  // ②b 技能列表：按当前会话工作区刷新（供 `/` 斜杠选择）
+  // ------------------------------------------------------------------ //
+  useEffect(() => {
+    if (state.mode !== "real") {
+      setSkills([]);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .listSkills(session?.workspace_path ?? "")
+      .then((res) => {
+        if (!cancelled) setSkills(res.enabled ? res.skills : []);
+      })
+      .catch(() => {
+        if (!cancelled) setSkills([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [state.mode, session?.workspace_path]);
 
   // ------------------------------------------------------------------ //
   // ③ 切换会话：拉该会话的消息和任务
@@ -640,6 +664,7 @@ export default function App() {
           onTaskModelChange={(m) => dispatch({ type: "SET_TASK_MODEL", model: m })}
           llm={state.llm}
           onOpenSettings={() => setSettingsOpen(true)}
+          skills={skills}
           hint={
             state.mode === "demo"
               ? "演示模式 · 不会调用 Agent"

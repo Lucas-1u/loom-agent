@@ -23,6 +23,7 @@ import logging
 import socket
 import sys
 import time
+from pathlib import Path
 
 import uvicorn
 
@@ -185,7 +186,12 @@ async def amain(args: argparse.Namespace) -> int:
     #   「模型配置」）可以随时改；改完不用重启 —— scheduler 每个任务启动时
     #   通过 _adapter_for 取当前配置建 adapter。
     #   放在这里建：必须早于 scheduler / spawner 的装配。
-    llm_settings = LlmSettingsManager(cfg.model, main_vision=cfg.budgets.main_vision)
+    llm_settings = LlmSettingsManager(
+        cfg.model,
+        main_vision=cfg.budgets.main_vision,
+        context_window=cfg.budgets.context_window,
+        prefs_path=Path(db_path).parent / "llm_prefs.json",
+    )
     agent_cfg = AgentConfig.from_budget_config(cfg.budgets, rag_auto=cfg.rag.auto_prefetch)
     # ★ Checkpoint 策略必须挂到 AgentConfig 上：TaskRuntime 读的是 config.checkpoint，
     #   以前没人赋值 → 服务端 checkpoint 从未落盘，恢复也就无从谈起。
@@ -300,11 +306,6 @@ async def amain(args: argparse.Namespace) -> int:
         names=[n for n in registry.names if "desktop" not in n],
     )
 
-    spawner.registry_factory = lambda mode="": (
-        readonly_registry if mode == "read-only"
-        else (registry if mode == "desktop" else no_desktop_registry)
-    )
-
     scheduler = TaskScheduler(
         store=store,
         hub=hub,
@@ -318,6 +319,10 @@ async def amain(args: argparse.Namespace) -> int:
         no_desktop_registry=no_desktop_registry,
         llm_settings=llm_settings,
         has_explicit_vision=explicit_override is not None,
+    )
+    spawner.registry_factory = lambda mode="": (
+        scheduler._readonly_registry if mode == "read-only" and scheduler._readonly_registry is not None
+        else (scheduler._registry if mode == "desktop" else (scheduler._no_desktop_registry or scheduler._registry))
     )
 
     # ---- ③b 中断任务恢复（Checkpoint，2026-11-11）----------------------
@@ -407,6 +412,7 @@ async def amain(args: argparse.Namespace) -> int:
         sandbox=sandbox,
         rag=rag_info,
         mcp=mcp_info,
+        mcp_manager=mcp_manager,
         workflow_store=workflow_store,
         workflow_info=workflow_info,
         # 对比表 #21：前端据此决定"联网搜索"开关是否可点
@@ -417,6 +423,7 @@ async def amain(args: argparse.Namespace) -> int:
         },
         # 对比表 #24：技能（全局层汇总；项目级按任务工作区扫）
         skills=skills_info,
+        skills_cfg=cfg.skills,
         # 对比表 #49：事件落盘（lifespan 里启动后台刷盘；退出前 flush）
         archive=archive if archive.enabled else None,
         # 对比表 #25：会话历史查询（/api/history、/api/tasks/{id}/replay）

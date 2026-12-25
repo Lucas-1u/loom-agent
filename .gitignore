@@ -41,6 +41,9 @@ sandbox/*.log
 sandbox/acl_grants.json
 sandbox/acl_grants.json.tmp
 sandbox/acl_tmp/
+# 非敏感模型偏好（如上下文长度，本机状态，不入库）
+sandbox/llm_prefs.json
+sandbox/llm_prefs.json.tmp
 
 # ---- 内部文档（面向项目作者，含本机环境细节，不适合放进公开仓库）----
 README(to us).md

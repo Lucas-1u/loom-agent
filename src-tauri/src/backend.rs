@@ -90,15 +90,31 @@ impl BackendProcess {
              `.venv\\Scripts\\python.exe -m backend.server` 看报错。",
         ))
     }
+
+    /// 显式停掉由本进程拉起的后端（Windows 下连带杀掉 .venv 子进程树与 MCP 子进程）。
+    /// 幂等：多次调用（如 RunEvent::Exit + Drop）安全无副作用。
+    pub fn shutdown(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let pid = child.id().to_string();
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 impl Drop for BackendProcess {
     fn drop(&mut self) {
-        // 只关自己启动的那个；复用别人的实例时 child 是 None
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.shutdown();
     }
 }
 

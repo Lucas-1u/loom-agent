@@ -246,6 +246,23 @@ class GraphTaskEngine:
         if st is not None and hasattr(st, "graph_trace"):
             st.graph_trace.append(name)
 
+    def compute_recursion_limit(self, state: TaskState) -> int:
+        """
+        计算传给 LangGraph `ainvoke` 的图级 `recursion_limit`。
+
+        ★ LangGraph 的 recursion_limit 只能在入口一次性传入，无法随运行期预算预续期动态放大；
+          真正的任务刹车由 `_pre_turn_check`（预算/取消/连续错误/重复循环熔断）负责，
+          因此图级上限必须覆盖续期后的最大可能轮次，避免长任务在第 40 轮左右被
+          `GraphRecursionError: Recursion limit of 160 reached` 误杀。
+        """
+        b = state.budgets
+        ext_cap = getattr(state, "budget_max_extensions", 0)
+        ext_turns = max(0, int(getattr(self.core.config, "budget_extend_turns", 10)))
+        if b.max_turns <= 0 or ext_cap < 0:
+            return 10_000
+        effective_max_turns = b.max_turns + ext_cap * ext_turns
+        return max(256, effective_max_turns * 8)
+
     # ------------------------------------------------------------------ #
     async def run(self, state: TaskState) -> None:
         """
@@ -255,7 +272,7 @@ class GraphTaskEngine:
           由 <code>AgentCore.run</code> 的顶层 try/except 统一收尾 ——
           <b>绝不静默切回 legacy 重跑</b>（工具副作用可能已发生）。
         """
-        limit = max(64, state.budgets.max_turns * 8)
+        limit = self.compute_recursion_limit(state)
         await self.app.ainvoke(
             {"task_id": state.task_id, "phase": "start", "route": "", "note": "",
              "turns": 0},

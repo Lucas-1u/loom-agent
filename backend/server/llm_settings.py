@@ -19,8 +19,10 @@ Loom 现在会打包发给别人用。让使用者去改 `.env` 再重启后端�
 
 ★ 三条铁律
 ──────────────────────────────────────────────────────────────
-① **不落盘**。前端填的 key 只活在内存里。这是用户的凭据，不该被我们写进
+① **凭据不落盘**。前端填的 `api_key` 只活在内存里。这是用户的凭据，不该被我们写进
    仓库里的 `.env`（打包发出去时 `.env` 可能跟着一起发）。重启即还原。
+   （非敏感的用户偏好如 `context_window` 若传入了 `prefs_path`，则会持久化到本机 JSON，
+    确保重启后不回退默认值；点击「恢复默认」时会清除该记录。）
 ② **不回显**。`public()` 只给 `api_key_set: bool`，接口永不返回 key 原文。
 ③ **只影响下一个任务**。正在跑的任务已经在用自己的 adapter —— 半路换模型
    会让它前半段用一个模型的上下文、后半段用另一个，行为不可预测。
@@ -29,12 +31,23 @@ Loom 现在会打包发给别人用。让使用者去改 `.env` 再重启后端�
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import urllib.error
+import urllib.request
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
-from ..config import MODEL_PRESETS, ModelConfig, RuntimeModelConfig
+from ..config import (
+    DEFAULT_CONTEXT_WINDOW,
+    MAX_CONTEXT_WINDOW,
+    MIN_CONTEXT_WINDOW,
+    MODEL_PRESETS,
+    ModelConfig,
+    RuntimeModelConfig,
+)
 from ..models.adapter import ModelAdapter, ModelError
 from ..models.openai_compat import OpenAICompatAdapter
 from ..models.vision import VisionConfig
@@ -63,9 +76,19 @@ class LlmSettingsManager:
     只存**一份**：`self._current`。没有覆盖时它就是 `.env` 的值。
     """
 
-    def __init__(self, base: ModelConfig, *, main_vision: bool = False) -> None:
+    def __init__(
+        self,
+        base: ModelConfig,
+        *,
+        main_vision: bool = False,
+        context_window: int = DEFAULT_CONTEXT_WINDOW,
+        prefs_path: str | Path | None = None,
+    ) -> None:
         self._base = base
         self._default_main_vision = bool(main_vision)
+        raw_cw = int(context_window) if context_window else DEFAULT_CONTEXT_WINDOW
+        self._default_context_window = max(MIN_CONTEXT_WINDOW, min(MAX_CONTEXT_WINDOW, raw_cw))
+        self._prefs_path = Path(prefs_path) if prefs_path is not None else None
         # 启动时的默认值快照（config.py 里已经存好了；老调用方没存就现补）
         if not base.default_provider:
             base.default_provider = base.provider
@@ -74,6 +97,9 @@ class LlmSettingsManager:
             base.default_model = base.model
             base.default_models = list(base.models)
 
+        persisted_cw = self._load_persisted_context_window()
+        effective_cw = persisted_cw if persisted_cw is not None else self._default_context_window
+
         self._current = RuntimeModelConfig(
             provider=base.provider,
             base_url=base.base_url,
@@ -81,8 +107,10 @@ class LlmSettingsManager:
             model=base.model,
             preset_models=self._preset_models(base.provider, base.models),
             main_vision=self._default_main_vision,
+            context_window=effective_cw,
         )
-        self._overridden = False
+        self._overridden = persisted_cw is not None and persisted_cw != self._default_context_window
+        self._live_models_cache: dict[str, list[str]] = {}
         # ★ 按 key 缓存**多份** adapter，而不是只留最后一份：
         #   任务 A 选模型 X、任务 B 选模型 Y 会交替启动，只缓存一份的话
         #   每次切换都新建实例，adapter 里"哪些模型已判死"的轮换记忆
@@ -106,6 +134,47 @@ class LlmSettingsManager:
     def overridden(self) -> bool:
         return self._overridden
 
+    def refresh_local_models(self, *, timeout_s: float = 1.5) -> list[str]:
+        """探测本地网关（如 magpie）的 /v1/models，实时同步新接入模型。
+
+        失败或非本地网关时静默保留静态预设，绝不阻塞设置面板。
+        """
+        cfg = self._current
+        spec = MODEL_PRESETS.get(cfg.provider) or {}
+        if not spec.get("local") or not cfg.base_url:
+            return []
+        url = cfg.base_url.rstrip("/") + "/models"
+        headers = {"User-Agent": "loom-agent"}
+        key = cfg.api_key or ("loom-local" if spec.get("key_optional") else "")
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            log.debug("探测本地模型列表失败（将沿用静态预设）：%s (%s)", url, exc)
+            return []
+        items = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            return []
+        live: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            mid = str((item or {}).get("id") or "").strip() if isinstance(item, dict) else ""
+            if mid and mid not in seen:
+                seen.add(mid)
+                live.append(mid)
+        if not live:
+            return []
+        # 实时列表作为当前供应商的真相来源；若当前选中的模型不在列表里仍保留在首位避免丢失
+        merged = list(live)
+        if cfg.model and cfg.model not in seen:
+            merged.insert(0, cfg.model)
+        self._live_models_cache[cfg.provider] = merged
+        self._current.preset_models = list(merged)
+        return merged
+
     def public(self) -> dict[str, Any]:
         """给前端的完整视图（永远不含密钥原文）。"""
         return {
@@ -121,6 +190,7 @@ class LlmSettingsManager:
                     self._base.default_provider, self._base.default_models
                 ),
                 "main_vision": self._default_main_vision,
+                "context_window": self._default_context_window,
             },
             "presets": self._catalog(),
         }
@@ -137,6 +207,7 @@ class LlmSettingsManager:
         model: str | None = None,
         clear_api_key: bool = False,
         main_vision: bool | None = None,
+        context_window: int | None = None,
     ) -> dict[str, Any]:
         """改配置。只改传进来的字段，没传的保持原样。
 
@@ -188,6 +259,18 @@ class LlmSettingsManager:
         if main_vision is not None:
             nxt.main_vision = bool(main_vision)
 
+        if context_window is not None:
+            try:
+                cw = int(context_window)
+            except (TypeError, ValueError) as exc:
+                raise LlmSettingsError("context_window", "上下文长度必须是整数（单位：tokens）") from exc
+            if cw < MIN_CONTEXT_WINDOW or cw > MAX_CONTEXT_WINDOW:
+                raise LlmSettingsError(
+                    "context_window",
+                    f"上下文长度需在 {MIN_CONTEXT_WINDOW:,} 到 {MAX_CONTEXT_WINDOW:,} tokens 之间",
+                )
+            nxt.context_window = cw
+
         # ---- 校验：宁可在保存时报错，也不要在任务跑到一半才炸 ----
         if not nxt.base_url:
             raise LlmSettingsError("base_url", "供应商地址不能为空（例如 http://127.0.0.1:3425/v1）")
@@ -207,12 +290,14 @@ class LlmSettingsManager:
 
         self._current = nxt
         self._overridden = True
+        if context_window is not None:
+            self._save_persisted_context_window(nxt.context_window)
         self._adapters.clear()        # 旧配置的 adapter 全部作废
         self._adapter_order.clear()
         log.info(
-            "模型配置已更新：provider=%s base_url=%s model=%s api_key=%s main_vision=%s",
+            "模型配置已更新：provider=%s base_url=%s model=%s api_key=%s main_vision=%s context_window=%d",
             nxt.provider, nxt.base_url, nxt.model,
-            "已设置" if nxt.api_key else "空", nxt.main_vision,
+            "已设置" if nxt.api_key else "空", nxt.main_vision, nxt.context_window,
         )
         return self.public()
 
@@ -227,8 +312,10 @@ class LlmSettingsManager:
                 self._base.default_provider, self._base.default_models
             ),
             main_vision=self._default_main_vision,
+            context_window=self._default_context_window,
         )
         self._overridden = False
+        self._clear_persisted_prefs()
         self._adapters.clear()
         self._adapter_order.clear()
         log.info("模型配置已恢复默认：%s / %s", self._current.provider, self._current.model)
@@ -311,6 +398,7 @@ class LlmSettingsManager:
             "model": self._current.model,
             "base_url": self._current.base_url,
             "main_vision": bool(self._current.main_vision),
+            "context_window": int(self._current.context_window),
             "overridden": self._overridden,
         }
 
@@ -327,6 +415,53 @@ class LlmSettingsManager:
     # ===================================================================== #
     # 内部
     # ===================================================================== #
+    def _load_persisted_context_window(self) -> int | None:
+        """从本机偏好文件读取已保存的 context_window（绝不保存或读取 api_key）。"""
+        if self._prefs_path is None or not self._prefs_path.exists():
+            return None
+        try:
+            raw = json.loads(self._prefs_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            log.warning("读取模型偏好文件失败（将回退默认上下文长度）：%s (%s)", self._prefs_path, exc)
+            return None
+        if not isinstance(raw, dict) or "context_window" not in raw:
+            return None
+        try:
+            cw = int(raw["context_window"])
+        except (TypeError, ValueError):
+            log.warning("模型偏好文件中的 context_window 非法：%r", raw.get("context_window"))
+            return None
+        if cw < MIN_CONTEXT_WINDOW or cw > MAX_CONTEXT_WINDOW:
+            log.warning(
+                "模型偏好文件中的 context_window 超出范围 [%d, %d]：%d",
+                MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW, cw,
+            )
+            return None
+        log.info("已从 %s 恢复上下文长度：context_window=%d", self._prefs_path, cw)
+        return cw
+
+    def _save_persisted_context_window(self, context_window: int) -> None:
+        """原子写入本机偏好文件（仅含非敏感偏好 context_window）。"""
+        if self._prefs_path is None:
+            return
+        try:
+            self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._prefs_path.with_name(self._prefs_path.name + ".tmp")
+            payload = {"context_window": int(context_window)}
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self._prefs_path)
+        except OSError as exc:
+            log.warning("保存模型偏好文件失败：%s (%s)", self._prefs_path, exc)
+
+    def _clear_persisted_prefs(self) -> None:
+        """恢复默认时移除本机偏好文件。"""
+        if self._prefs_path is None:
+            return
+        try:
+            self._prefs_path.unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("清除模型偏好文件失败：%s (%s)", self._prefs_path, exc)
+
     @staticmethod
     def _env_key_of(provider: str) -> str:
         """环境里该供应商的 key（没配就是空串）。只在换供应商时读一次。"""
@@ -346,15 +481,14 @@ class LlmSettingsManager:
                 models.append(m)
         return models
 
-    @staticmethod
-    def _catalog() -> list[dict[str, Any]]:
+    def _catalog(self) -> list[dict[str, Any]]:
         return [
             {
                 "id": pid,
                 "label": spec["label"],
                 "base_url": spec["base_url"],
                 "model": spec["model"],
-                "models": list(spec.get("models") or []),
+                "models": list(self._live_models_cache.get(pid) or spec.get("models") or []),
                 "key_env": spec["key_env"],
                 "key_optional": bool(spec.get("key_optional")),
                 "local": bool(spec.get("local")),

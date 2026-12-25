@@ -441,6 +441,14 @@ class TaskScheduler:
                 return bool(getattr(current, "main_vision", False))
         return bool(getattr(self._config, "main_vision", False))
 
+    def _current_context_window(self) -> int:
+        """读取当前生效的模型上下文长度（tokens，运行时设置优先，否则回退启动配置）。"""
+        if self._llm_settings is not None:
+            current = getattr(self._llm_settings, "current", None)
+            if current is not None and hasattr(current, "context_window"):
+                return int(getattr(current, "context_window", 0) or 0)
+        return int(getattr(self._config, "context_window", 0) or 0)
+
     def _registry_for(self, task_id: str, *, main_vision: bool | None = None) -> ToolRegistry:
         """
         按任务的会话模式 + 联网搜索开关 + 视觉能力状态挑注册表。
@@ -489,6 +497,21 @@ class TaskScheduler:
         if drop:
             reg = reg.without(*drop)
         return reg
+
+    def refresh_mcp_tools(self, mcp_manager: Any) -> dict[str, Any]:
+        """MCP Server 重启后增量同步新工具，并重建 read-only / 非桌面派生视图。"""
+        if mcp_manager is None:
+            return {"registered": [], "skipped": [], "servers": []}
+        from ..mcp.tool import register_mcp_tools
+
+        report = register_mcp_tools(self._registry, mcp_manager)
+        if self._readonly_registry is not None:
+            self._readonly_registry = self._registry.readonly_view()
+        if self._no_desktop_registry is not None:
+            self._no_desktop_registry = self._registry.filter(
+                names=[n for n in self._registry.names if "desktop" not in n],
+            )
+        return report
 
     # ===================================================================== #
     # Checkpoint 恢复（2026-11-11 接线）
@@ -694,11 +717,18 @@ class TaskScheduler:
         #   真正兜底的刹车仍在：软熔断（同参重复）、连续错误、无进展终止。
         mode = self._mode_of.get(task_id, "")
         task_main_vision = self._current_main_vision()
+        task_context_window = self._current_context_window()
         task_config = self._config
-        if mode == "desktop" or getattr(task_config, "main_vision", False) != task_main_vision:
+        if (
+            mode == "desktop"
+            or getattr(task_config, "main_vision", False) != task_main_vision
+            or getattr(task_config, "context_window", 0) != task_context_window
+        ):
             task_config = copy.copy(self._config)
         if getattr(task_config, "main_vision", False) != task_main_vision:
             task_config.main_vision = task_main_vision
+        if getattr(task_config, "context_window", 0) != task_context_window:
+            task_config.context_window = task_context_window
         if mode == "desktop":
             task_config.max_seconds = getattr(self._config, "desktop_max_seconds", 0.0)
             task_config.max_turns = getattr(self._config, "desktop_max_turns", 0)

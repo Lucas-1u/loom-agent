@@ -29,12 +29,13 @@ MCP Client 与 Server 生命周期（M4.1，第一版只支持本地 stdio）。
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any
 
-from .config import McpConfig, McpServerConfig, build_child_env
+from .config import McpConfig, McpGatewayGuard, McpServerConfig, build_child_env
 
 log = logging.getLogger("loom.mcp")
 
@@ -64,6 +65,7 @@ class DiscoveredTool:
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None = None
     title: str = ""
+    server_instructions: str = ""
 
     @property
     def source(self) -> dict[str, str]:
@@ -82,6 +84,7 @@ class CallOutcome:
     error: str = ""
     raw_types: list[str] = field(default_factory=list)
     truncated: bool = False
+    images: list[dict[str, Any]] = field(default_factory=list)
 
 
 class _Worker:
@@ -94,9 +97,11 @@ class _Worker:
         self.timeout_s = cfg.timeout_s or default_timeout
         self.startup_timeout = startup_timeout
         self.tools: list[DiscoveredTool] = []
+        self.instructions: str = ""
         self.session: Any = None
         self.error: str = ""
         self.state: str = "idle"       # idle | connecting | ready | failed | closed
+        self._effect_cache: dict[str, str] = {}
         self._stop = asyncio.Event()
         self._ready = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -149,7 +154,8 @@ class _Worker:
                 #   list_tools 上，如果设成"单次调用超时"（比如 1s），启动握手就会超时。
                 #   单次调用的超时由 call_tool(read_timeout_seconds=) + wait_for 控制。
                 async with ClientSession(read, write, read_timeout_seconds=None) as session:
-                    await asyncio.wait_for(session.initialize(), timeout=self.startup_timeout)
+                    init_res = await asyncio.wait_for(session.initialize(), timeout=self.startup_timeout)
+                    self.instructions = str(getattr(init_res, "instructions", "") or "").strip()
                     listed = await asyncio.wait_for(session.list_tools(), timeout=self.startup_timeout)
                     self.tools = [
                         DiscoveredTool(
@@ -159,6 +165,7 @@ class _Worker:
                             description=t.description or "",
                             input_schema=dict(t.input_schema or {}),
                             output_schema=getattr(t, "output_schema", None),
+                            server_instructions=self.instructions,
                         )
                         for t in listed.tools
                     ]
@@ -201,6 +208,7 @@ class _Worker:
             "trust": self.cfg.trust,
             "command": self.cfg.command,
             "args_count": len(self.cfg.args),
+            "has_instructions": bool(self.instructions),
         }
 
     # ---- 调用 --------------------------------------------------------------
@@ -271,11 +279,22 @@ def _normalize(result: Any, *, max_chars: int = 12_000) -> CallOutcome:
     """
     texts: list[str] = []
     kinds: list[str] = []
+    images: list[dict[str, Any]] = []
     for part in getattr(result, "content", None) or []:
         kind = getattr(part, "type", "") or type(part).__name__
         kinds.append(str(kind))
         if kind == "text":
             texts.append(getattr(part, "text", "") or "")
+        elif kind == "image":
+            raw_data = str(getattr(part, "data", "") or "")
+            mime = str(
+                getattr(part, "mime_type", None)
+                or getattr(part, "mimeType", None)
+                or "image/png"
+            ).strip() or "image/png"
+            if raw_data and len(images) < 8 and len(raw_data) <= 28_000_000:
+                images.append({"data": raw_data, "mime": mime, "index": len(images)})
+            texts.append(f"[image 内容（{mime}，约 {len(raw_data)} base64 字符）]")
         else:
             # 非文本内容：保留类型与粗略体积，避免把二进制塞进上下文
             size = len(str(getattr(part, "data", "") or ""))
@@ -296,6 +315,7 @@ def _normalize(result: Any, *, max_chars: int = 12_000) -> CallOutcome:
         is_error=is_error,
         raw_types=kinds,
         truncated=truncated,
+        images=images,
     )
 
 
@@ -371,6 +391,94 @@ class McpManager:
         """按配置决定某个工具的风险等级（默认 WRITE = 需要审批）。"""
         cfg = next((c for c in self.config.servers if c.server_id == server_id), None)
         return cfg.risk_for(tool) if cfg else None
+
+    def gateway_guard_for(self, server_id: str, tool: str) -> McpGatewayGuard | None:
+        """查询网关工具是否配置了参数级前置守卫。"""
+        cfg = next((c for c in self.config.servers if c.server_id == server_id), None)
+        if cfg is None:
+            return None
+        return cfg.gateway_guards.get(tool)
+
+    @staticmethod
+    def _parse_outcome_json(outcome: CallOutcome) -> Any:
+        candidates: list[Any] = []
+        if isinstance(outcome.structured, dict):
+            candidates.append(outcome.structured)
+            inner = outcome.structured.get("result")
+            if isinstance(inner, str) and inner.strip().startswith(("{", "[")):
+                try:
+                    candidates.append(json.loads(inner))
+                except ValueError:
+                    pass
+        elif isinstance(outcome.structured, list):
+            candidates.append(outcome.structured)
+
+        txt = (outcome.text or "").strip()
+        if txt and txt.startswith(("{", "[")):
+            try:
+                candidates.append(json.loads(txt))
+            except ValueError:
+                pass
+        return candidates
+
+    @staticmethod
+    def _extract_effect_from_payload(payloads: Any, target_name: str = "") -> str:
+        """从 describe_tool / search_tools 返回中抽取标准化 effect。"""
+        items = payloads if isinstance(payloads, list) else [payloads]
+        for payload in items:
+            if not isinstance(payload, dict):
+                continue
+            # 1) describe_tool 形状：顶层 effect 或 tool/result 子对象
+            for node in (payload, payload.get("tool"), payload.get("result")):
+                if isinstance(node, dict):
+                    eff = str(node.get("effect") or "").strip().lower()
+                    if eff:
+                        return eff
+            # 2) search_tools 形状：results 列表中精确匹配 name
+            results = payload.get("results")
+            if isinstance(results, list) and target_name:
+                for item in results:
+                    if isinstance(item, dict) and str(item.get("name") or "").strip() == target_name:
+                        eff = str(item.get("effect") or "").strip().lower()
+                        if eff:
+                            return eff
+        return ""
+
+    async def probe_gateway_effect(self, server_id: str, tool: str, target_name: str) -> str:
+        """探测网关内部目标工具的副作用等级（read / write），按 fail-closed 兜底。"""
+        guard = self.gateway_guard_for(server_id, tool)
+        fallback = guard.default_effect.lower() if guard else "write"
+        target = str(target_name or "").strip()
+        worker = self._workers.get(server_id)
+        if guard is None or not target or worker is None or not worker.alive:
+            return fallback
+
+        cache_key = f"{tool}:{target}"
+        cached = worker._effect_cache.get(cache_key)
+        if cached:
+            return cached
+
+        resolved = ""
+        # 1. 优先调 describe_tool 拿准确元信息
+        if guard.describe_tool and any(t.name == guard.describe_tool for t in worker.tools):
+            out = await worker.call(guard.describe_tool, {"name": target}, timeout=10.0)
+            if out.kind in ("timeout", "disconnected", "unavailable"):
+                return fallback
+            if out.ok:
+                resolved = self._extract_effect_from_payload(self._parse_outcome_json(out), target)
+
+        # 2. 兜底用 search_tools 精确名字匹配
+        if not resolved and guard.search_tool and any(t.name == guard.search_tool for t in worker.tools):
+            out = await worker.call(guard.search_tool, {"query": target, "limit": 5}, timeout=10.0)
+            if out.kind in ("timeout", "disconnected", "unavailable"):
+                return fallback
+            if out.ok:
+                resolved = self._extract_effect_from_payload(self._parse_outcome_json(out), target)
+
+        if resolved:
+            worker._effect_cache[cache_key] = resolved
+            return resolved
+        return fallback
 
     # ---- 调用 --------------------------------------------------------------
     async def call(self, server_id: str, tool: str, args: dict[str, Any],

@@ -61,6 +61,15 @@ pub fn run() {
 
       Ok(())
     })
-    .run(tauri::generate_context!())
-    .expect("error while building tauri application");
+    .build(tauri::generate_context!())
+    .expect("error while building tauri application")
+    .run(|app_handle, event| {
+      if let tauri::RunEvent::Exit = event {
+        if let Some(state) = app_handle.try_state::<AppState>() {
+          if let Ok(mut b) = state._backend.lock() {
+            b.shutdown();
+          }
+        }
+      }
+    });
 }

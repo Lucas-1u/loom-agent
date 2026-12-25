@@ -77,8 +77,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mode", default="", choices=["", "read-only", "workspace-write", "full-access", "desktop"],
                    help="权限模式（默认 workspace-write）；desktop = 可操控桌面模式")
 
-    # 阶段开关（对比实验）
-    p.add_argument("--no-plan", action="store_true", help="关闭 PLAN 阶段")
+    # 阶段开关（对比实验；默认已收敛到 update_todo，PLAN 需显式 --plan 开启）
+    p.add_argument("--plan", action="store_true", help="显式开启旧版前置 PLAN 阶段（默认关闭）")
+    p.add_argument("--no-plan", action="store_true", help="（兼容旧参数，默认已关闭 PLAN 阶段）")
     p.add_argument("--no-reflect", action="store_true", help="关闭 REFLECT 阶段")
     p.add_argument("--no-stream", action="store_true", help="关闭流式（不显示思维链）")
 
@@ -132,7 +133,7 @@ async def run_one(
         max_turns=args.max_turns or cfg.budgets.max_turns,
         max_seconds=args.timeout or cfg.budgets.max_seconds,
         approval_timeout_s=approval_timeout,
-        use_plan_phase=not args.no_plan,
+        use_plan_phase=bool(args.plan and not args.no_plan),
         use_reflect_phase=not args.no_reflect,
         stream=not args.no_stream,
     )

@@ -27,7 +27,10 @@ Server 明确返回业务错误 → EXECUTION_ERROR + `is_error=True` 标记；
 
 from __future__ import annotations
 
+import base64
+import datetime as _dt
 import json
+import os
 import re
 from typing import Any
 
@@ -103,6 +106,7 @@ class McpTool(Tool):
         # ★ 风险等级**只**由配置决定，不读 Server 给的 annotations
         self.risk = risk
         self.source = dict(spec.source)
+        self.server_instructions = str(getattr(spec, "server_instructions", "") or "").strip()
 
     def describe_action(self, args: dict[str, Any], ctx: ToolContext) -> dict[str, str]:
         return {
@@ -124,14 +128,82 @@ class McpTool(Tool):
                 self.name, ErrorKind.EXECUTION_ERROR, "任务已取消，MCP 工具调用未执行",
                 hint="不要重试这个调用；等用户重新发起任务。",
             )
+        # ★ 网关参数级前置守卫（如 sw_call_tool）：read-only 会话下探测目标工具真实 effect，
+        #   仅放行 read，其余全部 fail-closed 拦截。
+        guard = self.manager.gateway_guard_for(self.server_id, self.original_name)
+        session_mode = (getattr(ctx, "session_mode", "") or "").strip().lower()
+        if guard is not None and session_mode == "read-only":
+            target_name = str((args or {}).get(guard.target_arg) or "").strip()
+            if not target_name:
+                return ToolResult.failure(
+                    self.name, ErrorKind.INVALID_ARGUMENTS,
+                    f"{self.original_name} 缺少目标工具参数 {guard.target_arg}",
+                    hint="请先用搜索工具查清目标工具名后再调用。",
+                )
+            effect = await self.manager.probe_gateway_effect(self.server_id, self.original_name, target_name)
+            if effect.lower() not in guard.read_effects:
+                return ToolResult.failure(
+                    self.name, ErrorKind.PERMISSION_DENIED,
+                    f"read-only 模式下禁止通过 {self.original_name} 执行非只读目标工具「{target_name}」（effect={effect}）",
+                    hint="请切换到 workspace-write / full-access 模式，或改用只读查询类工具。",
+                )
         with timed() as t:
             outcome = await self.manager.call(
                 self.server_id, self.original_name, args or {}, timeout=None
             )
-            return self._to_result(outcome, t.ms)
+            return self._to_result(outcome, t.ms, workspace=getattr(ctx, "workspace", "") or "")
 
     # ---- 结果归一化 --------------------------------------------------------
-    def _to_result(self, outcome: CallOutcome, duration_ms: int) -> ToolResult:
+    def _materialize_images(self, raw_images: list[dict[str, Any]], workspace: str) -> list[dict[str, Any]]:
+        """把 MCP 返回的 base64 图片落盘成引用（ImageRef 协议，不内联塞进上下文）。"""
+        if not raw_images:
+            return []
+        base_dir = os.path.join(workspace or os.getcwd(), "capture", "mcp")
+        try:
+            os.makedirs(base_dir, exist_ok=True)
+        except OSError:
+            return []
+
+        mime_ext = {
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/jpg": ".jpg",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+            "image/bmp": ".bmp",
+        }
+        ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        safe_srv = _UNSAFE_NAME.sub("_", self.server_id).strip("_") or "mcp"
+        safe_tool = _UNSAFE_NAME.sub("_", self.original_name).strip("_") or "tool"
+        saved: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_images):
+            b64 = str(item.get("data") or "").strip()
+            mime = str(item.get("mime") or "image/png").strip().lower()
+            if not b64:
+                continue
+            try:
+                raw = base64.b64decode(b64, validate=True)
+            except Exception:  # noqa: BLE001 —— 跳过坏 base64，不拖垮工具文本返回
+                continue
+            if not raw or len(raw) > 20 * 1024 * 1024:
+                continue
+            ext = mime_ext.get(mime, ".png")
+            fname = f"mcp_{safe_srv}_{safe_tool}_{ts}_{idx}{ext}"
+            abs_path = os.path.realpath(os.path.join(base_dir, fname))
+            try:
+                with open(abs_path, "wb") as fh:
+                    fh.write(raw)
+            except OSError:
+                continue
+            saved.append({
+                "path": abs_path,
+                "mime": mime,
+                "bytes": len(raw),
+                "label": f"MCP 图片 {self.server_id}/{self.original_name} #{idx + 1}",
+            })
+        return saved
+
+    def _to_result(self, outcome: CallOutcome, duration_ms: int, *, workspace: str = "") -> ToolResult:
         data = {
             "source": self.source,
             "content_types": outcome.raw_types,
@@ -159,10 +231,15 @@ class McpTool(Tool):
                 hint="这是 Server 返回的业务错误，按内容调整参数或换方法。",
                 data=data, duration_ms=duration_ms,
             )
+        saved_images = self._materialize_images(getattr(outcome, "images", None) or [], workspace)
+        if saved_images:
+            data["saved_images"] = [img["path"] for img in saved_images]
         summary = outcome.text or "（MCP 工具成功返回，但没有文本内容）"
         if len(summary) > 400:
             summary = summary[:400] + "…"
-        return ToolResult.success(self.name, summary, data=data, duration_ms=duration_ms)
+        return ToolResult.success(
+            self.name, summary, data=data, duration_ms=duration_ms, images=saved_images or None,
+        )
 
 
 def register_mcp_tools(registry: Any, manager: McpManager) -> dict[str, Any]:

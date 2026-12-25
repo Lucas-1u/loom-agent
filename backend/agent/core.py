@@ -79,11 +79,16 @@ from ..models.adapter import ImageRef, Message, ModelAdapter, ModelError, ToolCa
 from ..tools.base import ErrorKind, ToolContext, ToolResult
 from ..tools.path_safety import normalize_root
 from ..tools.registry import ToolRegistry, execute
-from . import audit_gate, rag_coordinator, read_cache
+from . import audit_gate, budget_policy, rag_coordinator, read_cache
 from .approval import args_fingerprint  # noqa: F401  # 保留导出：历史代码/测试可能引用
 from .context import ContextBuilder, TurnBuilder, phase_hint
 from .policy import Policy, make_context
-from .compaction import ContextCompactor, ContextStats, measure
+from .compaction import (
+    ContextCompactor,
+    ContextStats,
+    measure,
+    measure_non_reasoning_chars,
+)
 from .history_log import (HistorySink, StoreHistorySink, dump_entries,
                           entries_to_messages, find_tool_call_gaps,
                           messages_to_entries)
@@ -93,6 +98,7 @@ from .scope import hits as _scope_hits, norm_rel as _scope_norm, scan_tree, with
 from .state import (
     Evidence,
     PlanStep,
+    RiskLevel,
     TaskState,
     TaskStatus,
     normalize_session_mode,
@@ -144,7 +150,9 @@ class AgentConfig:
         max_errors: int = 5,
         approval_timeout_s: float = 180.0,
         min_evidence: int = 1,
-        use_plan_phase: bool = True,
+        # 默认关闭前置 PLAN 阶段与机器自动打勾，统一收敛到模型自维护的 update_todo 清单；
+        # 保留开关仅用于显式对照实验与历史单测兼容。
+        use_plan_phase: bool = False,
         use_reflect_phase: bool = True,
         fast_path: bool = True,
         reflect_mode: str = "auto",
@@ -152,8 +160,9 @@ class AgentConfig:
         max_verification_retries: int = 2,
         stream: bool = True,
         # ---- 上下文压缩（第五批）-------------------------------------
-        # 阈值是**字符数**（没有可靠 tokenizer，不假装精确 token 数）。
-        # 60k 字符 ≈ 40k token 估算，对 128k 窗口的模型留足余量。
+        # context_window > 0 时按用户设定的 token 窗口（默认 80% 真实 prompt_tokens）触发压缩；
+        # 0 = 沿用下方字符阈值（单元测试与兜底）。
+        context_window: int = 0,
         compact_max_chars: int = 60_000,
         compact_keep_turns: int = 3,
         compact_long_turn_chars: int = 20_000,
@@ -161,10 +170,11 @@ class AgentConfig:
         # False = 图片不进上下文（当前 spark-x2.6 就是这样）；
         # True  = 工具产出的图片以引用形式进主对话，超出 keep 张数的自动卸载。
         main_vision: bool = False,
-        image_keep_recent: int = 2,
-        # ---- 预算续期（第六批）-------------------------------------
-        # 有界续期：只续一次，幅度固定。出现循环/停滞/冲突时绝不续。
+        image_keep_recent: int = 24,
+        # ---- 预算续期（有界多次 + 多轴联动预续期）----------------------
         budget_extend_turns: int = 10,
+        budget_extend_tool_calls: int = 20,
+        budget_max_extensions: int = -1,
         budget_extend_enabled: bool = True,
         # ---- 桌面模式专属预算（desktop 权限模式用）----------------------
         # ★ 桌面控制是多轮"截图→定位→点击→验证"往返，300s 天然偏紧。
@@ -177,12 +187,13 @@ class AgentConfig:
         # ---- 秒数预算有界续期（大任务长思考兜底）------------------------
         # ★ 轮次续期已有；秒数此前无续期，一过墙钟上限直接砍。补一个同构的
         #   有界续期：仍在推进且无循环/冲突/停滞就续一次 +budget_extend_seconds。
-        budget_extend_seconds: float = 120.0,
+        budget_extend_seconds: float = 180.0,
         # ---- 编排引擎（M1 / M4.3）：graph 默认；legacy 为显式兜底 ----
         orchestrator: str = "graph",
         # ---- 项目知识检索（M3）：任务开始时是否自动检索用户目标 ----------
-        # 关掉后只剩 search_docs 工具（模型按需调用），用于 A/B 对比。
-        rag_auto: bool = True,
+        # 默认关闭（改为工具化按需检索，避免多题/大工作区跨目录误注入与锚定污染）；
+        # 需要预检索时可通过 LOOM_RAG_AUTO=1 或显式 rag_auto=True 打开。
+        rag_auto: bool = False,
         # ---- Checkpoint（P0）：跨进程恢复策略 ----
         # ★ 以前这里**没有**这个字段：TaskRuntime 用 getattr(config, "checkpoint", None)
         #   读它，永远拿到 None → 服务端 checkpoint 一次都没落过盘
@@ -211,12 +222,15 @@ class AgentConfig:
         # 0 = 关闭（对照实验用）
         self.max_verification_retries = max_verification_retries
         self.stream = stream
+        self.context_window = max(0, int(context_window or 0))
         self.compact_max_chars = compact_max_chars
         self.compact_keep_turns = compact_keep_turns
         self.compact_long_turn_chars = compact_long_turn_chars
         self.main_vision = main_vision
         self.image_keep_recent = image_keep_recent
         self.budget_extend_turns = budget_extend_turns
+        self.budget_extend_tool_calls = budget_extend_tool_calls
+        self.budget_max_extensions = budget_max_extensions
         self.budget_extend_enabled = budget_extend_enabled
         self.desktop_max_seconds = desktop_max_seconds
         self.desktop_max_turns = desktop_max_turns
@@ -234,10 +248,11 @@ class AgentConfig:
             fast_path=getattr(b, "fast_path", True),
             reflect_mode=getattr(b, "reflect_mode", "auto"),
             reflect_every_n_turns=getattr(b, "reflect_every_n_turns", 4),
+            context_window=getattr(b, "context_window", 0),
             compact_max_chars=getattr(b, "compact_max_chars", 60_000),
             compact_keep_turns=getattr(b, "compact_keep_turns", 3),
             main_vision=getattr(b, "main_vision", False),
-            image_keep_recent=getattr(b, "image_keep_recent", 2),
+            image_keep_recent=getattr(b, "image_keep_recent", 24),
             max_turns=b.max_turns,
             max_seconds=b.max_seconds,
             max_tool_calls=b.max_tool_calls,
@@ -246,11 +261,13 @@ class AgentConfig:
             approval_timeout_s=b.approval_timeout_s,
             min_evidence=b.min_evidence,
             budget_extend_turns=getattr(b, "budget_extend_turns", 10),
+            budget_extend_tool_calls=getattr(b, "budget_extend_tool_calls", 20),
+            budget_max_extensions=getattr(b, "budget_max_extensions", -1),
             budget_extend_enabled=getattr(b, "budget_extend_enabled", True),
             desktop_max_seconds=getattr(b, "desktop_max_seconds", 0.0),
             desktop_max_turns=getattr(b, "desktop_max_turns", 0),
             desktop_max_tool_calls=getattr(b, "desktop_max_tool_calls", 0),
-            budget_extend_seconds=getattr(b, "budget_extend_seconds", 120.0),
+            budget_extend_seconds=getattr(b, "budget_extend_seconds", 180.0),
         )
         for k, v in overrides.items():
             if hasattr(cfg, k):
@@ -421,7 +438,7 @@ class AgentCore:
         # 对比表 #12：keep_images 控制"上下文里最多留几张图"，更早的卸载成占位符；
         # P1 §3.2：显式关闭逐轮滑动截断，KV 前缀稳定性由写入期 Spill + _prepare_messages 检查点修剪/压缩保障。
         self.context = ContextBuilder(
-            keep_images=getattr(self.config, "image_keep_recent", 2),
+            keep_images=getattr(self.config, "image_keep_recent", 24),
             sliding_compress=False,
         )
         self.extra_rules = extra_rules
@@ -437,6 +454,7 @@ class AgentCore:
         # Skill：按工作区扫描的技能库（run() 里构建；这里先占位，
         #   否则"没走到 run 就被调用"的路径会 AttributeError）
         self._skills: Any = None
+        self._preloaded_skills: list[Any] = []
         # Spill：溢出存储 + 工具结果修剪（对齐 DeepSeek Harness dsh-spill-policy）
         from .spill import SpillPolicyConfig, apply_spill
         from .tool_result_pruner import PrunerConfig, prune_messages
@@ -469,6 +487,7 @@ class AgentCore:
         self._state: TaskState | None = None
         self._history: list[Message] = []
         self._system_prompt: str = ""
+        self._last_prompt_tokens: int = 0
         # 取消事件：__init__ 就创建（cancel() 不依赖 run() 已启动）
         self._cancel_event: asyncio.Event = asyncio.Event()
 
@@ -590,6 +609,26 @@ class AgentCore:
         self._active_state = state
         self._user_input.on_late_answer = self._on_late_answer
 
+        # ---- 技能库扫描 & 用户 `/skill` 显式选择解析 --------------------
+        # ★ 必须早于 min_evidence / fast_path 判定：用户显式选中 `/skill` 时，
+        #   哪怕只带简短指令，也不走"纯聊天 fast-path"，保证工具链与证据门禁生效。
+        from ..prompts.system import build_system_prompt, tool_line
+        from ..skills import SkillLibrary, parse_slash_skills, render_skill
+
+        self._skills = SkillLibrary.from_config(
+            getattr(self.config, "skills", None), workspace=root,
+        )
+        self._preloaded_skills, _ = parse_slash_skills(state.goal, self._skills)
+        if self._skills.count:
+            log.info("任务 %s 可用技能 %d 个：%s",
+                     state.task_id, self._skills.count, "、".join(self._skills.names))
+        if self._preloaded_skills:
+            log.info("任务 %s 用户显式预载入技能 %d 个：%s",
+                     state.task_id, len(self._preloaded_skills),
+                     "、".join(s.name for s in self._preloaded_skills))
+        for bad in self._skills.skipped:
+            log.warning("跳过技能目录 %s：%s", bad.get("dir", "?"), bad.get("reason", "?"))
+
         # ---- 预算：上限始终跟随配置 -------------------------------------
         # ★ 恢复时**只有上限**被刷新，用量（turns_used / tool_calls_used / errors_used）
         #   保持快照里的值 —— 否则"断一次续一次"就能无限续命，预算形同虚设。
@@ -601,6 +640,9 @@ class AgentCore:
         b.max_errors = self.config.max_errors
         b.approval_timeout_s = self.config.approval_timeout_s
         b.min_evidence = 0 if self._is_fast_path(state) else self.config.min_evidence
+        state.budget_max_extensions = (
+            self.config.budget_max_extensions if self.config.budget_extend_enabled else 0
+        )
         if resumed:
             # ★ 墙钟预算的口径是"实际在跑的时间"：进程死掉的那段不该算进预算，
             #   否则断一次就把长任务的剩余时间吃掉一大截，恢复等于白恢复。
@@ -617,8 +659,10 @@ class AgentCore:
             max_chars=self.config.compact_max_chars,
             keep_recent_turns=self.config.compact_keep_turns,
             long_turn_chars=self.config.compact_long_turn_chars,
+            context_window=self.config.context_window,
             summarizer=self._summarize_history,
         )
+        self._last_prompt_tokens = 0
         # ---- 历史持久化（M1）：sink 在 __init__ 注入；这里只重置游标 ------
         self._history_persisted = 0
         self._history_seq = 0
@@ -643,21 +687,6 @@ class AgentCore:
             state.baseline_files = dict(resume.baseline_files or {})
 
         # ---- 系统提示 ---------------------------------------------------
-        from ..prompts.system import build_system_prompt, tool_line
-        from ..skills import SkillLibrary
-
-        # ★ 技能库按**工作区**扫描：项目级 .loom/skills 跟着仓库走，
-        #   用户级 ~/.loom/skills 跨项目可用，内置目录兜底。
-        #   扫描很便宜（几个目录，几个小文件），每任务一次即可。
-        self._skills = SkillLibrary.from_config(
-            getattr(self.config, "skills", None), workspace=root,
-        )
-        if self._skills.count:
-            log.info("任务 %s 可用技能 %d 个：%s",
-                     state.task_id, self._skills.count, "、".join(self._skills.names))
-        for bad in self._skills.skipped:
-            log.warning("跳过技能目录 %s：%s", bad.get("dir", "?"), bad.get("reason", "?"))
-
         tool_lines = [tool_line(self.registry.get(n)) for n in sorted(self.registry.names)]
         self._system_prompt = build_system_prompt(
             workspace=root,
@@ -666,6 +695,8 @@ class AgentCore:
             rag=self.knowledge is not None,
             session_mode=state.session_mode,
             skill_catalog=self._skills.catalog_text(),
+            preloaded_skills=[render_skill(s) for s in self._preloaded_skills],
+            mcp_instructions=None if self._is_fast_path(state) else self.registry.mcp_instructions(),
         )
 
         # ---- 主模型视觉协议（对比表 #12）--------------------------------
@@ -867,6 +898,8 @@ class AgentCore:
 
     def _is_fast_path(self, state: TaskState) -> bool:
         """是否为轻量/对话型 Fast-Path（跳过预检索、强制规划与强制证据门禁）。"""
+        if getattr(self, "_preloaded_skills", None):
+            return False
         return bool(getattr(self.config, "fast_path", True)) and state.intent == "chat"
 
     def _should_plan(self, state: TaskState) -> bool:
@@ -922,36 +955,7 @@ class AgentCore:
         if violation is not None:
             kind, limit, used = violation
             verdict = self._budget_verdict(state, kind)
-            extended = False
-            if not state.budget_extended:
-                if kind == "turns" and verdict["extend"]:
-                    state.budget_extended = True
-                    extra = self.config.budget_extend_turns
-                    state.budgets.max_turns += extra
-                    state.budget_reason = f"{verdict['label']}（续期 +{extra} 轮）"
-                    log.info("任务 %s 预算续期 +%d 轮：%s", state.task_id, extra, verdict["label"])
-                    self.bus.error(
-                        "budget_extended",
-                        f"预算续期 +{extra} 轮：{verdict['label']}（仍在推进且无循环/冲突）",
-                        fatal=False,
-                        turn=state.turn,
-                    )
-                    extended = True
-                elif kind == "seconds" and verdict["extend_seconds"]:
-                    state.budget_extended = True
-                    extra = self.config.budget_extend_seconds
-                    state.budgets.max_seconds += extra
-                    state.budget_reason = f"{verdict['label']}（秒数续期 +{extra}s）"
-                    log.info("任务 %s 秒数预算续期 +%.0fs：%s",
-                             state.task_id, extra, verdict["label"])
-                    self.bus.error(
-                        "budget_extended",
-                        f"秒数预算续期 +{extra:.0f}s：{verdict['label']}（仍在推进且无循环/冲突）",
-                        fatal=False,
-                        turn=state.turn,
-                    )
-                    extended = True
-            if extended:
+            if self._apply_budget_extension(state, kind, verdict, proactive=False):
                 return "extended", verdict["label"]
             state.budget_reason = verdict["label"] if kind == "turns" else f"budget_{kind}"
             self.bus.budget_exceeded(kind, limit, used, turn=state.turn)
@@ -966,6 +970,14 @@ class AgentCore:
             state.finish(TaskStatus.ABORTED, self._fallback_answer(state, reason), reason)
             self.bus.task_end("aborted", state.final_answer, reason)
             return "stop", reason
+
+        # ★ 临近阈值预续期（Proactive）：在模型看到"快超限"而提前退缩之前自动扩容。
+        if self.config.budget_extend_enabled and state.can_extend_budget():
+            near = budget_policy.approaching_budget(state)
+            if near is not None:
+                verdict = self._budget_verdict(state, near)
+                if verdict["extend"]:
+                    self._apply_budget_extension(state, near, verdict, proactive=True)
 
         return "proceed", ""
 
@@ -1272,6 +1284,15 @@ class AgentCore:
         ctx.bus = self.bus              # M6：工作流工具用它发 workflow.state 事件
         ctx.user_input = self._user_input  # ask_user 工具用它挂起等用户回答
         ctx.skills = getattr(self, "_skills", None)  # skill 工具用它载入技能正文
+        ctx.task_state = state          # update_todo 工具用它写入持久清单与进展笔记
+        # ★ 轮内预算续期防抖：长思考或单轮多工具调用可能在 _pre_turn_check 后跨过
+        #   seconds / tool_calls 阈值；先尝试按进展续期再进 Policy，避免误报预算耗尽吓停模型。
+        mid_violation = state.budget_violation()
+        if mid_violation is not None:
+            mid_kind = mid_violation[0]
+            self._apply_budget_extension(
+                state, mid_kind, self._budget_verdict(state, mid_kind), proactive=False
+            )
         decision = self.policy.check(
             tc.name,
             tc.arguments,
@@ -1325,7 +1346,7 @@ class AgentCore:
             self._note_rag_tool_result(state, tc, res, duration_ms)
 
         # ---- 留痕 -------------------------------------------------------
-        state.record_tool_call(
+        ev = state.record_tool_call(
             tc.id, tc.name, tc.arguments,
             ok=res.ok,
             summary=res.summary,
@@ -1345,8 +1366,8 @@ class AgentCore:
                 stderr_tail=str(res.data.get("stderr") or ""),
             )
 
-        # ---- 证据（成功的只读观测才算）----------------------------------
-        if res.ok:
+        # ---- 证据（只算真实工作区观测/执行；update_todo 纯记账不能伪造观测）----
+        if res.ok and tc.name != "update_todo":
             state.add_evidence(
                 Evidence(
                     source=tc.name,
@@ -1376,6 +1397,15 @@ class AgentCore:
                 except Exception:  # noqa: BLE001
                     log.exception("变更记录解析失败")
 
+            # 工作区发生实质写/删后，使此前命令或读操作的重复计数失效（保留自身指纹以防死循环连写同内容）
+            has_change = isinstance(res.data, dict) and "change" in res.data
+            is_mutation = (
+                tool_obj is not None
+                and tool_obj.risk in (RiskLevel.WRITE, RiskLevel.DELETE)
+            )
+            if has_change or is_mutation:
+                state.clear_repeat_counts(keep_fingerprint=ev.fingerprint)
+
         # ---- 读取缓存维护（第五批）--------------------------------------
         self._track_read_cache(state, tc, res)
 
@@ -1388,6 +1418,19 @@ class AgentCore:
             turn=state.turn,
         )
         self.bus.observe(tc.id, res.summary[:120], turn=state.turn)
+
+        # ---- update_todo 实时同步到前端 plan 卡片（复用现有 SSE 契约，零前端改动）----
+        if res.ok and tc.name == "update_todo" and state.todos:
+            todo_steps = [
+                {
+                    "title": t.content,
+                    "detail": t.note or "",
+                    "status": "doing" if t.status == "in_progress" else t.status,
+                }
+                for t in state.todos
+            ]
+            latest_note = state.progress_notes[-1] if state.progress_notes else ""
+            self.bus.plan(todo_steps, latest_note, turn=state.turn)
 
         return res
 
@@ -1800,25 +1843,37 @@ class AgentCore:
         if compactor is None or not self._history:
             return msgs
 
-        need, reason, stats = compactor.should_compact(msgs, history=self._history)
+        need, reason, stats = compactor.should_compact(
+            msgs, history=self._history, last_prompt_tokens=self._last_prompt_tokens
+        )
         if not need:
             return msgs
 
         # ---- 工具结果修剪（对齐 DeepSeek Harness dsh-compaction-tool-result-pruner）----
         # compaction 之前先修剪历史里的 tool 消息中间部分：这些大块内容
         # （读大文件的结果）在后续轮次里已无用，模型只需知道"读过"。
+        pre_prune_chars = measure_non_reasoning_chars(msgs)
         self._history, pruned = self._prune_messages(
             self._history, config=self._pruner_config
         )
         if pruned:
             msgs = _build(self._history)
-            need, reason, stats = compactor.should_compact(msgs, history=self._history)
+            saved_chars = max(0, pre_prune_chars - measure_non_reasoning_chars(msgs))
+            adj_tokens = (
+                max(0, self._last_prompt_tokens - int(saved_chars / 2.5))
+                if self._last_prompt_tokens > 0
+                else 0
+            )
+            need, reason, stats = compactor.should_compact(
+                msgs, history=self._history, last_prompt_tokens=adj_tokens
+            )
             state.context_last = stats.as_dict()
             log.info(
                 "任务 %s 修剪了 %d 条工具结果（中间部分替换为标记）",
                 state.task_id, pruned,
             )
             if not need:
+                self._last_prompt_tokens = adj_tokens
                 return msgs
 
         outcome = await compactor.compact(
@@ -1830,6 +1885,7 @@ class AgentCore:
             return msgs
 
         self._history = outcome.new_history
+        self._last_prompt_tokens = 0
         # 压缩是历史日志里的一个事件：追加 marker，让持久化日志与内存演进对得上
         self._history_seq += 1
         await self._persist_marker(state, self._history_seq,
@@ -1875,82 +1931,24 @@ class AgentCore:
         return out or None
 
     # ===================================================================== #
-    # 预算策略（第六批）：耗尽原因分类 + 有界续期
+    # 预算策略（第六批）：耗尽原因分类 + 有界多轴续期（委托给 budget_policy）
     # ===================================================================== #
-    def _budget_verdict(self, state: TaskState, kind: str) -> dict[str, Any]:
-        """
-        给预算耗尽一个**基于可观测事实**的原因分类，并决定要不要续期。
-
-        分类（互斥，按优先级）：
-          scope_conflict       目标与授权范围冲突（扩预算解决不了，必须用户授权）
-          repeated_loop        最近反复出现相同参数的调用 / 相同失败的命令
-          stalled_plan         计划长期没有推进（没有步骤状态变化、没有新证据）
-          productive_progress  最近仍在产生新证据 / 新命令结果 / 步骤推进
-          unknown              证据不足
-
-        ★ 续期规则（全部有界）：
-          轮次续期：只对 repair / implementation / test_authoring 续一次；
-          diagnostic 不续（诊断拖得久通常是在原地打转）；
-          有范围冲突、有重复循环、计划停滞 → 一律不续。
-          续期幅度 = budget_extend_turns（默认 +10），只续一次。
-          ★ 秒数续期（第七批，新增）：墙钟预算此前**完全没有续期**，一过
-            上限直接砍，长思考的大任务（尤其桌面多轮往返）必被误杀。补一个
-            同构的有界续期：只要仍在有效推进、无循环/冲突/停滞就续一次，
-            幅度 = budget_extend_seconds（默认 +120s）。**不限意图**——
-            "思考久"不是某类任务的专利，桌面/诊断都可能长。轮次续期与秒数
-            续期共用 budget_extended 标志，整个任务生命周期只续一次。
-        """
-        last_n = state.tool_events[-6:]
-        # ---- 重复循环：最近 6 次调用里出现 ≥3 次完全相同的 (tool, args) ----
-        # ★ tool_events 里是 ToolEvent 对象（不是 dict）
-        sigs = [(e.tool, json.dumps(e.args or {}, sort_keys=True,
-                                    ensure_ascii=False)) for e in last_n]
-        dup = sum(1 for s in set(sigs) if sigs.count(s) >= 3)
-        repeated_loop = dup >= 1 and len(last_n) >= 4
-
-        # ---- 计划推进：最近是否有步骤状态变化 / 新证据 / 新命令 ----
-        recent_evidence = len(state.evidence_summary[-3:]) if state.evidence_summary else 0
-        recent_cmds = [c for c in state.command_history[-3:]]
-        new_cmds = len(recent_cmds)
-        plan_moving = any(
-            s.status.value == "in_progress" or s.evidence for s in state.plan[-2:]
-        ) if state.plan else False
-
-        # ---- 有效进展：最近的工具调用里有成功的（而不是连续失败）----
-        recent_ok = sum(1 for e in last_n if e.ok)
-        productive = recent_ok >= 2 or new_cmds >= 1 or plan_moving
-        # ★ 最近 6 次里有 3 次以上完全相同的调用 → 是循环，不算推进。
-        #   （连续 2 次相同调用不拦：重复验证是正常工作方式；
-        #     真正的连续重复由既有的 same_call_repeat 熔断兜底。）
-        if repeated_loop:
-            productive = False
-
-        if state.scope_conflicts:
-            label, extend = "scope_conflict", False
-        elif repeated_loop:
-            label, extend = "repeated_loop", False
-        elif not productive and recent_evidence == 0 and new_cmds == 0:
-            label, extend = "stalled_plan", False
-        elif state.intent in ("repair", "implementation", "test_authoring") and productive:
-            label, extend = "productive_progress", True
-        elif state.intent == "diagnostic":
-            label, extend = "verification_or_report", False
-        else:
-            label, extend = "unknown", False
-
-        # ---- 秒数续期判定（第七批）-------------------------------------
-        # ★ productive 为真时，repeated_loop 已被置 False，所以这里只需再排除
-        #   范围冲突。只要还在推进、没卡在冲突里，就给一次秒数续期——
-        #   这正是"大任务长思考"需要的兜底，不按 intent 设限。
-        extend_seconds = (
-            productive and not state.scope_conflicts and not state.budget_extended
+    def _apply_budget_extension(
+        self,
+        state: TaskState,
+        trigger_kind: str,
+        verdict: dict[str, Any],
+        *,
+        proactive: bool,
+    ) -> bool:
+        return budget_policy.apply_budget_extension(
+            state, trigger_kind, verdict, config=self.config, bus=self.bus, proactive=proactive,
         )
 
-        return {
-            "label": label,
-            "extend": extend and not state.budget_extended,
-            "extend_seconds": extend_seconds,
-        }
+    def _budget_verdict(self, state: TaskState, kind: str) -> dict[str, Any]:
+        cfg = getattr(self, "config", None)
+        enabled = getattr(cfg, "budget_extend_enabled", True) if cfg is not None else True
+        return budget_policy.budget_verdict(state, kind, extend_enabled=enabled)
 
 
     async def _finalize_text_reply(self, state: TaskState, reply: Any) -> str:
@@ -2218,6 +2216,8 @@ class AgentCore:
 
         state.llm_calls += 1
         state.prompt_tokens += prompt
+        if prompt > 0:
+            self._last_prompt_tokens = prompt
         state.completion_tokens += completion
         state.reasoning_tokens += reasoning
 

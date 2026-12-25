@@ -220,7 +220,7 @@ class ContextBuilder:
         *,
         max_tool_result_chars: int = MAX_TOOL_RESULT_CHARS,
         keep_full_results: int = 3,
-        keep_images: int = 2,
+        keep_images: int = 24,
         sliding_compress: bool = False,
     ) -> None:
         # 最近 N 个工具结果喂完整内容，更早的降级成摘要（仅在滑动模式或显式调用时使用）
@@ -283,6 +283,9 @@ class ContextBuilder:
             tail_blocks.append(self.render_plan(state))
         elif include_plan and state.plan_note:
             tail_blocks.append(f"# 关于计划\n{state.plan_note}")
+        todo_anchor = self.render_todo_anchor(state)
+        if todo_anchor:
+            tail_blocks.append(todo_anchor)
         if include_reminder:
             tail_blocks.append(self.render_progress(state))
         if tail_blocks:
@@ -333,6 +336,27 @@ class ContextBuilder:
         return "\n".join(lines)
 
     @staticmethod
+    def render_todo_anchor(state: TaskState) -> str:
+        """渲染持久任务清单与关键进展笔记（放在尾部动态区，跨压缩/裁剪全程保留）。"""
+        todos = getattr(state, "todos", None) or []
+        notes = getattr(state, "progress_notes", None) or []
+        if not todos and not notes:
+            return ""
+        lines: list[str] = ["# 持久任务清单与进展锚点（跨压缩保留）"]
+        if todos:
+            marks = {"done": "[x]", "in_progress": "[→]", "pending": "[ ]", "blocked": "[!]"}
+            for t in todos:
+                m = marks.get(getattr(t, "status", "pending"), "[ ]")
+                tid = f"({t.id}) " if getattr(t, "id", "") else ""
+                note = f" —— {t.note}" if getattr(t, "note", "") else ""
+                lines.append(f"- {m} {tid}{t.content}{note}")
+        if notes:
+            lines.append("\n## 关键进展笔记")
+            for n in notes:
+                lines.append(f"- {n}")
+        return "\n".join(lines)
+
+    @staticmethod
     def render_progress(state: TaskState) -> str:
         """
         进度提醒。
@@ -343,12 +367,15 @@ class ContextBuilder:
 
           把约束**提前告知**，比事后拒绝便宜得多。
           这是一个通用经验：程序侧的硬规则，应当尽量体现在提示词里。
+
+        ★ 为什么**绝不**把预算上限、剩余轮次/工具配额、自动续期状态写进提示词？
+          预算限制、多轴联动续期与循环/错误熔断均属于后端内部安全护栏。
+          实测若暴露 `turn / max_turns` 或剩余配额，模型会自行做减法并在高轮次时
+          产生“快到上限”的焦虑，进而带伤草率交付有缺陷的中间产物，而不是冷静重构或换路。
         """
         b = state.budgets
         lines = [
             "# 当前进度",
-            f"- 轮次：{state.turn} / {b.max_turns}",
-            f"- 已调用工具：{b.tool_calls_used} / {b.max_tool_calls} 次",
             f"- 已获得有效观测：{len([e for e in state.evidence_summary if e.ok])} 条"
             f"（收尾前至少需要 {b.min_evidence} 条）",
         ]
@@ -360,11 +387,7 @@ class ContextBuilder:
             lines.append("\n# 最近的工具调用")
             for ev in state.tool_events[-5:]:
                 flag = "成功" if ev.ok else f"失败({ev.error_kind})"
-                lines.append(f"- 第{ev.turn}轮 `{ev.tool}` → {flag}：{ev.summary[:80]}")
-
-        remaining = b.max_turns - state.turn
-        if remaining <= 3:
-            lines.append(f"\n⚠ 剩余轮次不多（{remaining} 轮）。请优先收敛，给出结论。")
+                lines.append(f"- `{ev.tool}` → {flag}：{ev.summary[:80]}")
 
         # ---- 第五批：范围冲突与读取缓存状态 ------------------------------
         # ★ 这两样必须在**每一轮**都出现在模型眼前：
@@ -393,7 +416,7 @@ class ContextBuilder:
                 rng = f"，范围 {item.get('range')}" if item.get("range") else ""
                 lines.append(
                     f"- {item.get('path')}｜hash:{item.get('hash')}｜"
-                    f"第 {item.get('turn')} 轮读｜{item.get('lines')} 行{rng}｜{avail}"
+                    f"{item.get('lines')} 行{rng}｜{avail}"
                 )
 
         return "\n".join(lines)

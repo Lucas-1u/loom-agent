@@ -179,6 +179,43 @@ class ToolRegistry:
         keys.sort()
         return [self._tools[n].to_spec() for n in keys]
 
+    def mcp_instructions(
+        self,
+        *,
+        max_per_server: int = 500,
+        max_total: int = 1500,
+    ) -> list[tuple[str, str]]:
+        """
+        汇总**当前注册表实际可见**的 MCP Server 自带 `instructions`。
+
+        ★ 按当前工具可见性自动过滤：若某 MCP Server 启动失败、未启用或在当前权限模式下
+          被剔除（如非 desktop 模式），这里不会返回它的说明；同时严格限长，避免污染上下文。
+        """
+        seen: set[str] = set()
+        out: list[tuple[str, str]] = []
+        used = 0
+        for name in sorted(self._tools.keys()):
+            tool = self._tools[name]
+            src = getattr(tool, "source", None)
+            if not isinstance(src, dict) or src.get("kind") != "mcp":
+                continue
+            sid = str(src.get("server") or "").strip()
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            raw = str(getattr(tool, "server_instructions", "") or "").strip()
+            if not raw:
+                continue
+            text = raw if len(raw) <= max_per_server else (raw[:max_per_server].rstrip() + "…")
+            if used + len(text) > max_total:
+                rem = max_total - used
+                if rem < 40:
+                    break
+                text = text[:rem].rstrip() + "…"
+            out.append((sid, text))
+            used += len(text)
+        return out
+
     def describe(self) -> list[dict[str, str]]:
         """给人看的工具清单（CLI 启动时打印）。"""
         out = []
@@ -219,7 +256,7 @@ def build_default_registry(
     """
     构建默认工具集。
 
-        readonly : list_files, read_file, capture_screen, load_skill
+        readonly : list_files, glob_files, grep_search, read_file, capture_screen, load_skill
                    (+ vision_look 仅配置了 LOOM_VISION_MODEL 时)
                    (+ desktop_locate 仅配置视觉模型时注册)
                    (+ search_docs 仅在注入知识库时可用)
@@ -243,10 +280,14 @@ def build_default_registry(
         （library 挂在 ToolContext 上），所以注册表不必为每个任务重建。
     """
     from .readonly.list_files import make as make_list
+    from .readonly.glob_files import make as make_glob
+    from .readonly.grep_search import make as make_grep
     from .readonly.read_file import make as make_read
 
     reg = ToolRegistry()
     reg.register(make_list(), group="readonly")
+    reg.register(make_glob(), group="readonly")
+    reg.register(make_grep(), group="readonly")
     reg.register(make_read(), group="readonly")
     # ★ Skill：按名载入技能正文（只读；read-only 任务也该能用）
     if skills:
@@ -261,6 +302,9 @@ def build_default_registry(
     # ★ ask_user：Agent 主动向用户提问（通用能力，read-only 也能用）
     from .readonly.ask_user import make as make_ask
     reg.register(make_ask(), group="readonly")
+    # ★ update_todo：长任务持久清单与关键进展锚点（仅写 TaskState，不动工作区文件）
+    from .readonly.todo import make as make_todo
+    reg.register(make_todo(), group="readonly")
     # ★ Computer-Use 方案2：视觉问答读图 / 桌面定位（支持动态回调复用主模型，
     #   或显式独立 LOOM_VISION_MODEL 配置；未配置时不注册）
     vision_ready = vision is not None and (callable(vision) or getattr(vision, "usable", False))

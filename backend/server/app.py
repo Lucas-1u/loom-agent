@@ -140,6 +140,7 @@ class LlmSettingsBody(BaseModel):
     # 否则每次只改模型都会把 key 抹掉。
     clear_api_key: bool = False
     main_vision: bool | None = None
+    context_window: int | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -197,10 +198,12 @@ def create_app(
     sandbox: Any = None,
     rag: dict[str, Any] | None = None,
     mcp: dict[str, Any] | None = None,
+    mcp_manager: Any = None,
     workflow_store: Any = None,
     workflow_info: dict[str, Any] | None = None,
     web_search: dict[str, Any] | None = None,
     skills: dict[str, Any] | None = None,
+    skills_cfg: Any = None,
     archive: EventArchive | None = None,
     retention_days: int = 0,
     history: Any = None,
@@ -298,6 +301,15 @@ def create_app(
             log.exception("读取当前模型配置失败")
             return {}
 
+    def _mcp_now() -> dict[str, Any] | None:
+        if mcp_manager is None:
+            return mcp
+        try:
+            return {**mcp_manager.status(), "enabled": True}
+        except Exception:  # noqa: BLE001
+            log.exception("读取 MCP 运行状态失败")
+            return mcp
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         """
@@ -323,8 +335,8 @@ def create_app(
             "sandbox": _sandbox_info(sandbox),
             # M3：项目知识检索（enabled/available/db/method）—— 前端据此提示"检索不可用"
             "rag": rag,
-            # M4.1：MCP Server 状态（id/state/tools/error）—— 不含 env 值
-            "mcp": mcp,
+            # M4.1：MCP Server 状态（id/state/tools/error）—— 优先实时读取 mcp_manager，不含 env 值
+            "mcp": _mcp_now(),
             # M6：异步工作流（enabled / 恢复摘要）
             "workflow": workflow_info or {"enabled": False},
             # 对比表 #21：联网搜索（enabled=总开关 / available=真的能搜）。
@@ -356,9 +368,10 @@ def create_app(
     # ===================================================================== #
     @app.get("/api/settings/llm")
     async def get_llm_settings() -> dict[str, Any]:
-        """当前模型配置 + 可选供应商目录（含各自预设模型列表）。"""
+        """当前模型配置 + 可选供应商目录（含各自预设模型列表；本地网关自动探测 /v1/models）。"""
         if llm_settings is None:
             raise HTTPException(501, "本服务未启用运行时模型配置（只读 .env）")
+        await asyncio.to_thread(llm_settings.refresh_local_models)
         return llm_settings.public()
 
     @app.put("/api/settings/llm")
@@ -381,6 +394,7 @@ def create_app(
                 model=body.model,
                 clear_api_key=body.clear_api_key,
                 main_vision=body.main_vision,
+                context_window=body.context_window,
             )
         except LlmSettingsError as exc:
             # 400 + 结构化 detail：前端要把"哪个字段错了"标在对应输入框上，
@@ -395,6 +409,77 @@ def create_app(
             raise HTTPException(501, "本服务未启用运行时模型配置（只读 .env）")
         llm_settings.reset()
         return llm_settings.public()
+
+    # ===================================================================== #
+    # MCP 状态与故障按需重启（P3 §5.2）
+    # ===================================================================== #
+    @app.get("/api/mcp")
+    async def get_mcp_status() -> dict[str, Any]:
+        """实时查看 MCP Server 连接状态与暴露工具列表。"""
+        return _mcp_now() or {"enabled": False, "servers": [], "tools": 0}
+
+    @app.post("/api/mcp/{server_id}/restart")
+    async def restart_mcp_server(server_id: str) -> dict[str, Any]:
+        """按 server_id 显式重启 MCP Server，重新发现工具并刷新调度器注册表。"""
+        if mcp_manager is None:
+            raise HTTPException(503, "MCP 未启用或未装配")
+        servers_cfg = getattr(getattr(mcp_manager, "config", None), "servers", None) or []
+        if not any(getattr(s, "server_id", "") == server_id for s in servers_cfg):
+            raise HTTPException(404, f"未知 MCP Server：{server_id}")
+
+        await mcp_manager.restart(server_id)
+        reg_report = (
+            scheduler.refresh_mcp_tools(mcp_manager)
+            if hasattr(scheduler, "refresh_mcp_tools")
+            else {"registered": []}
+        )
+        live = _mcp_now() or {"enabled": True, "servers": [], "tools": 0}
+        srv = next(
+            (s for s in (live.get("servers") or []) if s.get("id") == server_id),
+            {"id": server_id, "state": "unknown", "tools": [], "error": ""},
+        )
+        return {
+            "ok": srv.get("state") == "ready",
+            "server": srv,
+            "registered": reg_report.get("registered", []),
+            "mcp": live,
+        }
+
+    # ===================================================================== #
+    # 技能目录（/api/skills · 前端斜杠 `/` 菜单与按工作区刷新用）
+    # ===================================================================== #
+    @app.get("/api/skills")
+    async def list_skills(workspace: str = Query(default="")) -> dict[str, Any]:
+        """按工作区实时扫描可用技能，供前端 `/` 斜杠选择器与诊断面板使用。"""
+        if skills_cfg is not None and not getattr(skills_cfg, "enabled", True):
+            return {
+                "enabled": False,
+                "workspace": workspace,
+                "skills": [],
+                "roots": [],
+                "skipped": [],
+            }
+        from ..skills import SkillLibrary
+
+        lib = SkillLibrary.from_config(skills_cfg, workspace=workspace)
+        items = [
+            {
+                "name": s.name,
+                "description": s.description,
+                "source": s.source,
+                "root": s.root,
+                "chars": s.chars,
+                "files_count": len(s.files),
+            }
+            for s in sorted(lib.skills.values(), key=lambda x: x.name.lower())
+        ]
+        return {
+            "enabled": True,
+            "workspace": workspace,
+            "skills": items,
+            "roots": [{"path": r.path, "label": r.label} for r in lib.roots],
+            "skipped": list(lib.skipped),
+        }
 
     # ===================================================================== #
     # Session

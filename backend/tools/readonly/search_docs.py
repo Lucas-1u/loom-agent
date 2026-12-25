@@ -28,6 +28,8 @@ import asyncio
 from typing import Any
 
 from ..base import ErrorKind, Tool, ToolContext, ToolResult, timed
+from ..path_safety import PathViolation, resolve_in_workspace
+from ...agent.rag.discover import normalize_rel_prefix
 from ...agent.rag.service import KnowledgeBase
 from ...agent.state import RiskLevel
 
@@ -35,12 +37,14 @@ from ...agent.state import RiskLevel
 class SearchDocsTool(Tool):
     name = "search_docs"
     description = (
-        "在当前工作区的项目资料里做**全文关键词检索**（SQLite FTS5，不是语义检索）。"
+        "在当前工作区的项目资料里做**排序/语义文档检索**（支持 FTS5 BM25 关键词；启用向量时支持 semantic/hybrid）。"
         "覆盖 Markdown/纯文本/源码/配置等文本文件，返回命中的文件路径、行号区间、标题与片段。"
-        "适合：查项目约定、架构说明、历史设计决策、某个符号/命令出现在哪。"
-        "注意：① 结果只是\"这些位置出现了相关词\"，不代表内容正确或最新；"
-        "② 要修改某个文件前，仍必须用 read_file 读取它的真实内容；"
-        "③ 检索不到就如实说明没找到，不要编造引用。"
+        "适合：不确定精确措辞时跨长文档查规范、架构说明、历史设计决策。"
+        "若只是按文件名找文件请用 glob_files，找精确文本/符号/正则/报错行请优先用 grep_search。"
+        "注意：① 若任务限定了子目录/题号范围，务必传入 path_prefix（必要时配 exclude）；"
+        "② 结果只是\"这些位置与问题相关\"，不代表内容正确或最新；"
+        "③ 要修改某个文件前，仍必须用 read_file 读取它的真实内容；"
+        "④ 检索不到就如实说明没找到，不要编造引用。"
     )
     parameters = {
         "type": "object",
@@ -57,6 +61,15 @@ class SearchDocsTool(Tool):
                     "auto=用服务端默认配置。向量不可用时会自动降级为 keyword 并在结果里标注。"
                 ),
             },
+            "path_prefix": {
+                "type": "string",
+                "description": "可选：仅检索该相对子目录/文件路径前缀下的资料，例如 'docs' 或 'generation/102'。",
+            },
+            "exclude": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "可选：要排除的相对路径前缀或通配模式，例如 ['results/', 'work/']。",
+            },
             "k": {
                 "type": "integer",
                 "description": "最多返回几条片段，默认 4，上限 10。",
@@ -70,6 +83,7 @@ class SearchDocsTool(Tool):
 
     def __init__(self, knowledge: KnowledgeBase) -> None:
         self.knowledge = knowledge
+        self._indexed_workspaces: set[str] = set()
 
     def validate_args(self, args: dict[str, Any]) -> str:
         err = super().validate_args(args)
@@ -92,6 +106,24 @@ class SearchDocsTool(Tool):
             if mode not in ("auto", "keyword", "semantic", "hybrid"):
                 mode = "auto"
 
+            raw_prefix = str(args.get("path_prefix") or "").strip()
+            path_prefix = ""
+            if raw_prefix and raw_prefix != ".":
+                try:
+                    rp = resolve_in_workspace(ctx.workspace, raw_prefix, must_exist=False)
+                except PathViolation as exc:
+                    return ToolResult.failure(
+                        self.name, ErrorKind.PATH_OUTSIDE_WORKSPACE, str(exc),
+                        hint="path_prefix 必须是工作区内的相对路径。",
+                        duration_ms=t.ms,
+                    )
+                path_prefix = normalize_rel_prefix(rp.relative)
+
+            raw_exclude = args.get("exclude") or ()
+            exclude: tuple[str, ...] = tuple(
+                str(x).strip() for x in raw_exclude if isinstance(x, str) and x.strip()
+            ) if isinstance(raw_exclude, (list, tuple)) else ()
+
             if not self.knowledge.usable:
                 return ToolResult.failure(
                     self.name, ErrorKind.NOT_IMPLEMENTED,
@@ -100,9 +132,20 @@ class SearchDocsTool(Tool):
                     duration_ms=t.ms,
                 )
 
+            # 默认关闭启动自动预检索后，首次主动调用 search_docs 时按需增量建索引
+            ws_key = ctx.workspace.replace("\\", "/").rstrip("/").lower()
+            if ws_key not in self._indexed_workspaces or self.knowledge.stats(ctx.workspace).chunks == 0:
+                await asyncio.to_thread(self.knowledge.ensure_indexed, ctx.workspace)
+                self._indexed_workspaces.add(ws_key)
+
             outcome = await asyncio.to_thread(
-                self.knowledge.retrieve, ctx.workspace, query, k=k,
-                mode="" if mode == "auto" else mode
+                self.knowledge.retrieve,
+                ctx.workspace,
+                query,
+                k=k,
+                mode="" if mode == "auto" else mode,
+                path_prefix=path_prefix,
+                exclude=exclude,
             )
             if outcome.error:
                 return ToolResult.failure(

@@ -544,6 +544,8 @@ export interface LlmSettings {
   preset_models: string[];
   /** 主模型是否直接接收多模态图片（思考 + 视觉统一） */
   main_vision: boolean;
+  /** 用户设定的模型上下文长度（tokens） */
+  context_window: number;
   /** 是否被界面改过（false = 还是 .env 里的原值） */
   overridden: boolean;
   /** 「恢复默认」会回到哪 —— 不显示出来用户不敢点 */
@@ -554,6 +556,7 @@ export interface LlmSettings {
     api_key_set: boolean;
     preset_models: string[];
     main_vision: boolean;
+    context_window: number;
   };
   presets: LlmPreset[];
 }
@@ -567,6 +570,7 @@ export interface LlmSettingsPatch {
   /** 显式清空 key（普通输入框留空表示"不改"） */
   clear_api_key?: boolean;
   main_vision?: boolean;
+  context_window?: number;
 }
 
 /** 保存失败时后端会指名字段，前端据此把错误标在对应输入框上。 */
@@ -585,4 +589,63 @@ export async function updateLlmSettings(patch: LlmSettingsPatch): Promise<LlmSet
 
 export async function resetLlmSettings(): Promise<LlmSettings> {
   return request<LlmSettings>(ENDPOINTS.llmSettingsReset, { method: "POST" });
+}
+
+// --------------------------------------------------------------------------- //
+// MCP 状态与故障恢复（P3 §5.2）
+// --------------------------------------------------------------------------- //
+export interface McpServerStatus {
+  id: string;
+  state: string;
+  tools: string[];
+  error: string;
+  trust?: string;
+  command?: string;
+  args_count?: number;
+}
+
+export interface McpStatus {
+  enabled: boolean;
+  servers: McpServerStatus[];
+  tools: number;
+}
+
+export interface McpRestartResponse {
+  ok: boolean;
+  server: McpServerStatus;
+  registered: Array<Record<string, unknown>>;
+  mcp: McpStatus;
+}
+
+export async function getMcpStatus(): Promise<McpStatus> {
+  return request<McpStatus>(ENDPOINTS.mcp);
+}
+
+export async function restartMcpServer(serverId: string): Promise<McpRestartResponse> {
+  return request<McpRestartResponse>(ENDPOINTS.mcpRestart(serverId), { method: "POST" });
+}
+
+// --------------------------------------------------------------------------- //
+// Skills 目录（`/` 斜杠选择器）
+// --------------------------------------------------------------------------- //
+export interface SkillItem {
+  name: string;
+  description: string;
+  source: string;
+  root: string;
+  chars?: number;
+  files_count?: number;
+}
+
+export interface SkillsResponse {
+  enabled: boolean;
+  workspace: string;
+  skills: SkillItem[];
+  roots: Array<{ path: string; label: string }>;
+  skipped: Array<{ dir: string; reason: string }>;
+}
+
+export async function listSkills(workspace = ""): Promise<SkillsResponse> {
+  const q = workspace ? `?workspace=${encodeURIComponent(workspace)}` : "";
+  return request<SkillsResponse>(ENDPOINTS.skills + q);
 }

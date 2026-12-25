@@ -446,8 +446,8 @@ async def suite_pipeline() -> None:
     bus = EventBus()
     evs = collect(bus)
     core = AgentCore(ad, build_default_registry(knowledge=kb),
-                     config=AgentConfig(max_turns=6, min_evidence=0, use_reflect_phase=False,
-                                        rag_auto=True), bus=bus, knowledge=kb)
+                     config=AgentConfig(max_turns=6, min_evidence=0, use_plan_phase=True,
+                                        use_reflect_phase=False, rag_auto=True), bus=bus, knowledge=kb)
     st = await core.run("按发布约定改配置并跑测试", workspace=root)
     await bus.drain()
     modes = [e.data.get("mode") for e in evs if str(e.type) == "rag.result"]
@@ -722,6 +722,110 @@ def suite_events() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# [F] Agentic Search（glob_files / grep_search / path_prefix / .loomignore / 默认关 auto）
+# --------------------------------------------------------------------------- #
+async def suite_agentic_search() -> None:
+    print("\n[F] Agentic Search：默认关 auto / glob_files / grep_search / path_prefix / .loomignore")
+    from backend.config import RagConfig
+    from backend.tools.base import ToolContext
+    from backend.tools.readonly.glob_files import GlobFilesTool
+    from backend.tools.readonly.grep_search import GrepSearchTool
+    from backend.tools.readonly.search_docs import SearchDocsTool
+    from backend.prompts.system import SYSTEM_PROMPT
+
+    prev = os.environ.pop("LOOM_RAG_AUTO", None)
+    try:
+        rcfg = RagConfig.from_env()
+        check(rcfg.auto_prefetch is False, "★ RagConfig.from_env() 默认关闭 auto_prefetch")
+    finally:
+        if prev is not None:
+            os.environ["LOOM_RAG_AUTO"] = prev
+
+    check(AgentConfig().rag_auto is False, "★ AgentConfig 默认 rag_auto=False")
+    check("glob_files" in SYSTEM_PROMPT and "grep_search" in SYSTEM_PROMPT and "search_docs" in SYSTEM_PROMPT,
+          "★ SYSTEM_PROMPT 包含简洁检索工具路由原则")
+
+    reg = build_default_registry()
+    ro = reg.readonly_view()
+    check({"glob_files", "grep_search"} <= set(ro.names), "★ glob_files 与 grep_search 在 readonly_view 中可用")
+
+    root = new_ws()
+    try:
+        write(root, ".loomignore", "# ignore old outputs\nresults/\n*.tmp\n")
+        write(root, "generation/101/desc.yaml", "description: bracket housing 101\n")
+        write(root, "generation/102/desc.yaml", "description: flange cover 102 with R30 ears\n")
+        write(root, "generation/102/notes.md", "# Notes\n\nFlange cover uses real analytical arcs.\n")
+        write(root, "results/loom_v1/102/report.md", "# Old Report\n\nWRONG R30 concave valley flange cover\n")
+        write(root, "generation/102/scratch.tmp", "temp flange cover\n")
+        write(root, ".env", "SECRET=flange_cover_secret\n")
+        (Path(root) / "generation/102/bin.dat").write_bytes(b"flange\x00cover\x00binary")
+
+        ctx = ToolContext(workspace=root, ignored_dir_names=frozenset({".git", "node_modules", "__pycache__"}))
+
+        # glob_files
+        gt = GlobFilesTool()
+        gr = await gt.run({"pattern": "*.yaml"}, ctx)
+        check(gr.ok and gr.data["files"] == ["generation/101/desc.yaml", "generation/102/desc.yaml"],
+              f"★ glob_files 递归匹配且跳过 .loomignore（{gr.data.get('files')}）")
+        gr_sub = await gt.run({"pattern": "*", "path": "generation/102"}, ctx)
+        check(gr_sub.ok and "generation/102/scratch.tmp" not in gr_sub.data["files"]
+              and "generation/101/desc.yaml" not in gr_sub.data["files"],
+              f"★ glob_files 支持 path 限域并跳过 *.tmp（{gr_sub.data.get('files')}）")
+        gr_esc = await gt.run({"pattern": "*", "path": "../"}, ctx)
+        check(not gr_esc.ok and gr_esc.error["kind"] == "path_outside_workspace",
+              "★ glob_files 拒绝越界路径")
+
+        # grep_search
+        rpt = GrepSearchTool()
+        rr = await rpt.run({"pattern": "flange cover"}, ctx)
+        hit_paths = {m["path"] for m in rr.data["matches"]}
+        check(rr.ok and hit_paths == {"generation/102/desc.yaml", "generation/102/notes.md"},
+              f"★ grep_search 命中目标且跳过 results/.tmp/二进制/.env（{sorted(hit_paths)}）")
+        rr_re = await rpt.run({"pattern": r"R\d+\s+ears", "regex": True, "path": "generation/102", "context": 1}, ctx)
+        check(rr_re.ok and rr_re.data["count"] == 1 and "context" in rr_re.data["matches"][0],
+              "★ grep_search 支持 regex + path + context")
+        rr_esc = await rpt.run({"pattern": "x", "path": "../"}, ctx)
+        check(not rr_esc.ok and rr_esc.error["kind"] == "path_outside_workspace",
+              "★ grep_search 拒绝越界路径")
+
+        # search_docs: 懒建索引 + .loomignore + path_prefix + exclude
+        kb = KnowledgeBase(RagConfig(
+            enabled=True, db_path=os.path.join(root, ".loom_rag_test.db"),
+            auto_prefetch=False, top_k=4, embed="off",
+        ))
+        sd = SearchDocsTool(kb)
+        sr = await sd.run({"query": "flange cover R30"}, ctx)
+        sd_paths = {h["path"] for h in sr.data["hits"]}
+        check(sr.ok and sd_paths and "results/loom_v1/102/report.md" not in sd_paths,
+              f"★ search_docs 关闭 auto 后按需懒建索引且尊重 .loomignore（{sorted(sd_paths)}）")
+        sr_pref = await sd.run({"query": "description", "path_prefix": "generation/101"}, ctx)
+        pref_paths = {h["path"] for h in sr_pref.data["hits"]}
+        check(sr_pref.ok and pref_paths == {"generation/101/desc.yaml"},
+              f"★ search_docs path_prefix 精确限域（{sorted(pref_paths)}）")
+        sr_exc = await sd.run({"query": "description", "exclude": ["generation/102/"]}, ctx)
+        exc_paths = {h["path"] for h in sr_exc.data["hits"]}
+        check(sr_exc.ok and "generation/102/desc.yaml" not in exc_paths,
+              f"★ search_docs exclude 精确排除（{sorted(exc_paths)}）")
+        sr_esc = await sd.run({"query": "x", "path_prefix": "../"}, ctx)
+        check(not sr_esc.ok and sr_esc.error["kind"] == "path_outside_workspace",
+              "★ search_docs 拒绝越界 path_prefix")
+
+        # 确认多工作区共享同一索引库时互不串扰
+        other = new_ws()
+        try:
+            write(other, "docs/other.md", "# Other\n\nFlange cover R30 in other workspace.\n")
+            kb.ensure_indexed(other)
+            sr_iso = await sd.run({"query": "flange cover R30"}, ctx)
+            iso_paths = {h["path"] for h in sr_iso.data["hits"]}
+            check("docs/other.md" not in iso_paths, "★ FTS JOIN workspace 隔离，不跨工作区串扰")
+        finally:
+            shutil.rmtree(other, ignore_errors=True)
+    finally:
+        close_all()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- #
 # 入口
 # --------------------------------------------------------------------------- #
 async def amain() -> int:
@@ -736,6 +840,7 @@ async def amain() -> int:
     await suite_pipeline()
     await suite_hybrid()
     suite_events()
+    await suite_agentic_search()
 
     passed = sum(1 for ok, _ in _results if ok)
     total = len(_results)

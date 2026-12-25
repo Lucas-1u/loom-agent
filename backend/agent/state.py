@@ -85,6 +85,38 @@ class RiskLevel(str, Enum):
     EXEC = "exec"           # 执行命令
 
 
+VALID_TODO_STATUSES = ("pending", "in_progress", "done", "blocked")
+
+
+@dataclass
+class TodoItem:
+    """跨上下文压缩保留的显式任务清单项（由模型通过 update_todo 维护）。"""
+
+    id: str
+    content: str
+    status: str = "pending"
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "content": self.content,
+            "status": self.status,
+            "note": self.note,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], *, fallback_id: str = "t1") -> "TodoItem":
+        raw_status = str(data.get("status") or "pending").strip().lower()
+        status = raw_status if raw_status in VALID_TODO_STATUSES else "pending"
+        return cls(
+            id=str(data.get("id") or fallback_id).strip()[:32] or fallback_id,
+            content=str(data.get("content") or "").strip()[:240],
+            status=status,
+            note=str(data.get("note") or "").strip()[:400],
+        )
+
+
 # --------------------------------------------------------------------------- #
 # 反序列化辅助（checkpoint 恢复用）
 # --------------------------------------------------------------------------- #
@@ -265,8 +297,10 @@ class Budgets:
             return ("turns", self.max_turns, self.turns_used)
         if self.max_tool_calls > 0 and self.tool_calls_used >= self.max_tool_calls:
             return ("tool_calls", self.max_tool_calls, self.tool_calls_used)
-        if self.max_errors > 0 and self.errors_used >= self.max_errors:
-            return ("errors", self.max_errors, self.errors_used)
+        # ★ 不再按全任务终身累计 errors_used 强杀长任务：
+        #   80~100 次工具调用里偶发 5 次小报错仍属正常推进（成功率 >90%），
+        #   真正的失败刹车由 core._pre_turn_check 的连续失败熔断（consecutive_errors >= max_errors）
+        #   与重复调用熔断负责。errors_used 仍继续累计用于统计观测。
         elapsed = time.time() - started_at
         if self.max_seconds > 0 and elapsed >= self.max_seconds:
             return ("seconds", self.max_seconds, round(elapsed, 1))
@@ -744,6 +778,8 @@ class TaskState:
     compaction_log: list[dict[str, Any]] = field(default_factory=list)
     # ---- 第六批：预算续期与耗尽原因分类 ----
     budget_extended: bool = False
+    budget_extensions_used: int = 0
+    budget_max_extensions: int = -1   # -1 = 有进展就一直续；0 = 禁用；>0 = 最多续 N 次
     budget_reason: str = ""
     # 上下文规模（最近一次 / 峰值）—— 字符数是实测，token 是估算
     context_last: dict[str, Any] = field(default_factory=dict)
@@ -791,6 +827,10 @@ class TaskState:
 
     # ---- 变更 --------------------------------------------------------------
     change_records: list[ChangeRecord] = field(default_factory=list)
+
+    # ---- 长任务持久化进度锚点（Todo + Milestones，跨压缩/断点保留）---------
+    todos: list[TodoItem] = field(default_factory=list)
+    progress_notes: list[str] = field(default_factory=list)
 
     # ---- 预算与计数 --------------------------------------------------------
     budgets: Budgets = field(default_factory=Budgets)
@@ -866,6 +906,22 @@ class TaskState:
         ev = ToolEvent(call_id="", tool=tool, args=args)
         return self._repeat_counter.get(ev.fingerprint, 0)
 
+    def clear_repeat_counts(self, *, keep_fingerprint: str = "") -> None:
+        """
+        工作区发生实质写/删操作后重置其它调用指纹的重复计数。
+
+        ★ 为什么保留 `keep_fingerprint`：
+          · 改文件（edit_file/write_file）后再重跑同一条命令（run_command）或重读同一文件，
+            运行环境已变化，不应被旧失败计数触发 max_same_call_repeat 误熔断；
+          · 但如果模型连续 N 次发出完全相同的 write_file/edit_file，仍能被自身指纹正常熔断。
+        """
+        if keep_fingerprint and keep_fingerprint in self._repeat_counter:
+            keep = self._repeat_counter[keep_fingerprint]
+            self._repeat_counter.clear()
+            self._repeat_counter[keep_fingerprint] = keep
+        else:
+            self._repeat_counter.clear()
+
     def failed_before(self, tool: str, args: dict[str, Any]) -> ToolEvent | None:
         """
         这个「工具+参数」之前有没有**确定性失败**过？返回那次失败的 ToolEvent。
@@ -919,6 +975,41 @@ class TaskState:
 
     def budget_violation(self) -> tuple[str, Any, Any] | None:
         return self.budgets.check(self.started_at)
+
+    def can_extend_budget(self) -> bool:
+        """是否允许继续自动预算续期（`-1` = 有进展就一直续；`0` = 禁止；兼容旧 `budget_extended=True`）。"""
+        if self.budget_max_extensions == 0:
+            return False
+        if self.budget_extensions_used == 0 and self.budget_extended:
+            return False
+        if self.budget_max_extensions < 0:
+            return True
+        return self.budget_extensions_used < self.budget_max_extensions
+
+    def set_todos(self, items: list[dict[str, Any]], *, max_items: int = 30) -> list[TodoItem]:
+        """整体更新持久化任务清单（供 update_todo 工具调用）。"""
+        out: list[TodoItem] = []
+        for idx, raw in enumerate(items[:max_items], 1):
+            if not isinstance(raw, dict):
+                continue
+            item = TodoItem.from_dict(raw, fallback_id=f"t{idx}")
+            if not item.content:
+                continue
+            out.append(item)
+        self.todos = out
+        return out
+
+    def append_progress_note(self, note: str, *, max_notes: int = 20) -> bool:
+        """追加一条已验证的关键进展/参数/踩坑笔记（自动去重并限长）。"""
+        clean = " ".join((note or "").strip().split())[:300]
+        if not clean:
+            return False
+        if self.progress_notes and self.progress_notes[-1] == clean:
+            return False
+        self.progress_notes.append(clean)
+        if len(self.progress_notes) > max_notes:
+            del self.progress_notes[:-max_notes]
+        return True
 
     def has_enough_evidence(self) -> bool:
         """
@@ -1163,6 +1254,8 @@ class TaskState:
             "session_mode": self.session_mode,
             "compaction_log": self.compaction_log[-10:],
             "budget_extended": self.budget_extended,
+            "budget_extensions_used": self.budget_extensions_used,
+            "budget_max_extensions": self.budget_max_extensions,
             "budget_reason": self.budget_reason,
             "context_last": self.context_last,
             "context_peak_chars": self.context_peak_chars,
@@ -1181,6 +1274,8 @@ class TaskState:
             "pending_approval": self.pending_approval.to_dict() if self.pending_approval else None,
             "approval_history": [a.to_dict() for a in self.approval_history],
             "change_records": [c.to_dict() for c in self.change_records],
+            "todos": [t.to_dict() for t in self.todos],
+            "progress_notes": list(self.progress_notes),
             "budgets": self.budgets.to_dict(),
             "consecutive_errors": self.consecutive_errors,
             "final_answer": self.final_answer,
@@ -1229,6 +1324,11 @@ class TaskState:
             engine=str(data.get("engine") or "graph"),
             session_mode=str(data.get("session_mode") or "workspace-write"),
             budget_extended=bool(data.get("budget_extended", False)),
+            budget_extensions_used=_as_int(
+                data.get("budget_extensions_used"),
+                1 if data.get("budget_extended") else 0,
+            ),
+            budget_max_extensions=_as_int(data.get("budget_max_extensions"), -1),
             budget_reason=str(data.get("budget_reason") or ""),
             context_peak_chars=_as_int(data.get("context_peak_chars")),
             read_reuse_hits=_as_int(data.get("read_reuse_hits")),
@@ -1270,6 +1370,12 @@ class TaskState:
         st.reflections = _as_dict_list(data.get("reflections"))
         st.cache_notes = [str(x) for x in (data.get("cache_notes") or [])]
         st.rag_used = [str(x) for x in (data.get("rag_used") or [])]
+        st.todos = [
+            TodoItem.from_dict(x, fallback_id=f"t{i}")
+            for i, x in enumerate(_as_dict_list(data.get("todos")), 1)
+            if str(x.get("content") or "").strip()
+        ]
+        st.progress_notes = [str(x) for x in (data.get("progress_notes") or []) if str(x).strip()]
         reloop = data.get("reflect_reloop")
         if isinstance(reloop, dict):
             st.reflect_streak = int(reloop.get("streak") or 0)

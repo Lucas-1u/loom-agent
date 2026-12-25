@@ -16,10 +16,11 @@ import hashlib
 import os
 from typing import Any
 
-# 快照时跳过的目录：版本库/依赖/缓存，以及 Loom 自己产生的备份
+# 快照时跳过的目录：版本库/依赖/缓存，以及 Loom 自己产生的运行时目录
 SKIP_DIRS = {
     ".git", "node_modules", ".venv", "venv", "__pycache__",
-    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".loom_backup",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".loom_backup", ".loom_checkpoints", ".loom_spill",
 }
 # 只有小于这个体积的文件才算哈希；更大的只用 size+mtime 推断，并标记为不确定
 MAX_HASH_BYTES = 512 * 1024

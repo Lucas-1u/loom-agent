@@ -139,7 +139,9 @@ _INTENT_KEYWORDS: dict[str, tuple[str, ...]] = {
     ),
     "implementation": (
         "实现", "新增", "加一个", "写一个", "开发", "支持", "增加",
-        "implement", "add a", "create a",
+        "建模", "绘制", "生成", "导出", "创建", "制作", "构建", "搭建",
+        "继续完成", "继续执行", "继续建模",
+        "implement", "add a", "create a", "build", "generate", "export",
     ),
 }
 
@@ -439,6 +441,34 @@ def extract_scoped_allowed(goal: str) -> list[str]:
     return out
 
 
+# 只禁止改动「输入/原/旧/参考/其他」等特定对象，或「仅查看本题/输入/参考目录」等限定范围读取时，
+# 属于局部范围约束而非全局 read_only。
+_SCOPED_OBJ_CN = (
+    r"(?:输入|原(?:始)?|源|旧|参考|已有|现有|基准|模板|题目|其他|其它|别的"
+    r"|上一(?:步|阶段|轮|题))"
+)
+_BAN_VERBS_CN = (
+    r"(?:不要修改|不许修改|禁止修改|别改|不准改|不要动|不要写入)"
+    r"(?:或覆盖|及覆盖|和覆盖|并覆盖|或删除|或改动|或重写)?"
+)
+_SCOPED_PRESERVE_RE = re.compile(
+    rf"(?:"
+    # ① 宾语在后：「不要修改或覆盖输入文件」「don't modify original files」
+    rf"{_BAN_VERBS_CN}\s*(?:任何)?(?:{_SCOPED_OBJ_CN}|input|original|source|existing|reference|other)"
+    rf"|don't\s+modify(?:\s+or\s+overwrite)?\s+(?:the\s+)?(?:input|original|source|existing|reference|other)"
+    # ② 宾语在前：「保持输入文件原样，不要修改或覆盖」「原文件不要改动」
+    rf"|{_SCOPED_OBJ_CN}(?:文件|图纸|输入|模型|目录|内容|代码|数据|样本|工程图)?\s*"
+    rf"(?:保持)?原样[，,；;\s]*{_BAN_VERBS_CN}"
+    rf"|保持\s*{_SCOPED_OBJ_CN}[^\n。；;]{{0,16}}?{_BAN_VERBS_CN}"
+    # ③ 具体文件路径后的括号局部保护：「`generation/102/input.png`（不要修改或覆盖）」
+    rf"|\.(?:png|jpg|jpeg|bmp|pdf|step|stp|yaml|yml|json|md|txt|py|sldprt|sldasm)[`'\"]*\s*[（(](?![^）)\n]*任何)[^）)\n]{{0,30}}?{_BAN_VERBS_CN}[^）)\n]*[）)]"
+    # ④ 限定读取范围：「仅查看本题目录」
+    rf"|仅查看\s*(?:本题|输入|参考|当前题|本目录|该目录|此目录|该文件夹|此文件夹|本题目录|输入目录|参考目录)"
+    rf")",
+    re.IGNORECASE,
+)
+
+
 def extract_constraints(goal: str) -> dict[str, bool]:
     """
     从任务文本里抽取用户明确约束（只认明确说法，不做委婉推断）。
@@ -452,7 +482,12 @@ def extract_constraints(goal: str) -> dict[str, bool]:
     text = _norm(goal)
     out: dict[str, bool] = {}
     for name, pats in _CONSTRAINT_PATTERNS.items():
-        out[name] = any(p in text for p in pats)
+        if name == "read_only":
+            # 摘掉「不要修改/覆盖输入文件」「不要修改原文件」等局部保护句后再判全局只读
+            ro_text = _SCOPED_PRESERVE_RE.sub(" ", text)
+            out[name] = any(p in ro_text for p in pats)
+        else:
+            out[name] = any(p in text for p in pats)
     if out.get("no_test_modification"):
         out["read_only"] = False
     # ★ 禁令后面跟了具体路径 → 是路径约束，不是全局只读（真实扩样抓到的 bug）

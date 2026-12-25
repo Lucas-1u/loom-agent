@@ -25,10 +25,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import os
+import struct
+import zlib
 from pathlib import Path
+from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ImageContent
 
 mcp = MCPServer("loom-test-server")
 
@@ -85,6 +91,70 @@ def read_note(path: str) -> str:
     if target.suffix.lower() != ".txt":
         raise ValueError("只允许 .txt")
     return target.read_text(encoding="utf-8")
+
+
+if os.environ.get("MCP_TEST_EXTRA") == "1":
+    _CATALOG: dict[str, dict[str, Any]] = {
+        "solidworks_mass_properties": {
+            "name": "solidworks_mass_properties",
+            "description": "Read mass, volume, surface area of active SolidWorks model.",
+            "effect": "read",
+        },
+        "solidworks_sketch_and_extrude": {
+            "name": "solidworks_sketch_and_extrude",
+            "description": "Create a sketch and boss extrude on active part.",
+            "effect": "write",
+        },
+    }
+
+    def _tiny_png_b64() -> str:
+        def _chunk(tag: bytes, data: bytes) -> bytes:
+            return (
+                struct.pack(">I", len(data))
+                + tag
+                + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            )
+        raw = b"".join(b"\x00" + (b"\x20\x60\xe0" * 6) for _ in range(4))
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", 6, 4, 8, 2, 0, 0, 0))
+            + _chunk(b"IDAT", zlib.compress(raw))
+            + _chunk(b"IEND", b"")
+        )
+        return base64.b64encode(png).decode("ascii")
+
+    @mcp.tool()
+    def sw_search_tools(query: str, limit: int = 5) -> str:
+        """检索 CAD 工具与副作用等级（测试用）。"""
+        _count("sw_search_tools")
+        q = (query or "").lower()
+        hits = [
+            item for name, item in _CATALOG.items()
+            if q in name.lower() or q in item["description"].lower()
+        ][:max(1, limit)]
+        return json.dumps({"query": query, "count": len(hits), "results": hits}, ensure_ascii=False)
+
+    @mcp.tool()
+    def sw_describe_tool(name: str) -> str:
+        """返回目标 CAD 工具描述与副作用等级（测试用）。"""
+        _count(f"sw_describe:{name}")
+        item = _CATALOG.get(name)
+        if item is None:
+            return json.dumps({"error": "not found", "name": name}, ensure_ascii=False)
+        return json.dumps(item, ensure_ascii=False)
+
+    @mcp.tool()
+    def sw_call_tool(name: str, arguments: dict[str, Any] | None = None) -> str:
+        """网关执行器（测试用）。"""
+        _count(f"sw_call:{name}")
+        return json.dumps({"called": name, "arguments": arguments or {}, "ok": True}, ensure_ascii=False)
+
+    @mcp.tool()
+    def render_preview() -> ImageContent:
+        """返回 MCP ImageContent 预览图（测试用）。"""
+        _count("render_preview")
+        return ImageContent(type="image", data=_tiny_png_b64(), mimeType="image/png")
 
 
 if __name__ == "__main__":

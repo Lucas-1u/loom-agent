@@ -80,6 +80,17 @@ class McpConfigError(ValueError):
     """配置无效（消息里只出现键名/结构问题，不回显值）。"""
 
 
+@dataclass(frozen=True)
+class McpGatewayGuard:
+    """网关工具（如 sw_call_tool）的参数级权限前置校验配置。"""
+
+    target_arg: str = "name"
+    describe_tool: str = ""
+    search_tool: str = ""
+    read_effects: tuple[str, ...] = ("read",)
+    default_effect: str = "write"
+
+
 @dataclass
 class McpServerConfig:
     server_id: str
@@ -92,6 +103,8 @@ class McpServerConfig:
     trust: str = "prompt"
     # 细粒度授权：这些工具当只读（仅当 trust=prompt 时生效）
     read_tools: tuple[str, ...] = ()
+    # 网关参数级前置守卫：tool_name → McpGatewayGuard
+    gateway_guards: dict[str, McpGatewayGuard] = field(default_factory=dict)
     timeout_s: float = 30.0
     # 命令解析的诊断信息（空 = 没问题）。连接失败时拼进 error，
     # 让"找不到命令"这类问题一眼能看出是配置还是环境。
@@ -266,6 +279,35 @@ def load_servers(path: str) -> list[McpServerConfig]:
         if not isinstance(read_tools, list) or not all(isinstance(t, str) for t in read_tools):
             raise McpConfigError(f"servers[{sid}] 的 read_tools 必须是字符串数组")
 
+        raw_guards = item.get("gateway_guards", {})
+        if raw_guards is None:
+            raw_guards = {}
+        if not isinstance(raw_guards, dict):
+            raise McpConfigError(f"servers[{sid}] 的 gateway_guards 必须是对象")
+        gateway_guards: dict[str, McpGatewayGuard] = {}
+        for g_tool, g_spec in raw_guards.items():
+            tool_key = str(g_tool or "").strip()
+            if not tool_key or not isinstance(g_spec, dict):
+                raise McpConfigError(f"servers[{sid}] 的 gateway_guards[{g_tool!r}] 格式非法")
+            raw_target = g_spec.get("target_arg", "name")
+            target_arg = str(raw_target).strip() if isinstance(raw_target, str) else ""
+            if not target_arg:
+                raise McpConfigError(f"servers[{sid}] 的 gateway_guards[{tool_key}].target_arg 不能为空")
+            describe_tool = str(g_spec.get("describe_tool") or "").strip()
+            search_tool = str(g_spec.get("search_tool") or "").strip()
+            raw_effects = g_spec.get("read_effects", ["read"])
+            if not isinstance(raw_effects, list) or not all(isinstance(x, str) and x.strip() for x in raw_effects):
+                raise McpConfigError(f"servers[{sid}] 的 gateway_guards[{tool_key}].read_effects 必须是非空字符串数组")
+            read_effects = tuple(x.strip().lower() for x in raw_effects) or ("read",)
+            default_effect = str(g_spec.get("default_effect") or "write").strip().lower() or "write"
+            gateway_guards[tool_key] = McpGatewayGuard(
+                target_arg=target_arg,
+                describe_tool=describe_tool,
+                search_tool=search_tool,
+                read_effects=read_effects,
+                default_effect=default_effect,
+            )
+
         cwd = str(item.get("cwd") or "")
         if cwd and not Path(cwd).is_dir():
             raise McpConfigError(f"servers[{sid}] 的 cwd 不存在或不是目录")
@@ -279,6 +321,7 @@ def load_servers(path: str) -> list[McpServerConfig]:
             enabled=bool(item.get("enabled", True)),
             trust=trust,
             read_tools=tuple(read_tools),
+            gateway_guards=gateway_guards,
             timeout_s=float(item.get("timeout_s") or 0) or 0.0,
             resolve_note=resolve_note,
         ))

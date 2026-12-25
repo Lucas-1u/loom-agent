@@ -14,7 +14,8 @@
     "test:sse": "npx esbuild src/services/eventStream.ts --bundle --format=esm --define:import.meta.env={} --outfile=.tmp/eventStream.mjs && node scripts/test-sse-transport.mjs",
     "test:thinking": "npx esbuild src/features/events/mergeThinking.ts --bundle --format=esm --outfile=.tmp/mergeThinking.mjs && node scripts/test-thinking-merge.mjs",
     "test:tasktree": "npx esbuild src/features/session/taskTree.ts --bundle --format=esm --outfile=.tmp/taskTree.mjs && node scripts/test-tasktree.mjs",
-    "test:branch": "npx esbuild src/components/BranchBar.tsx --bundle --format=esm --define:import.meta.env={} --external:react --external:react-dom --outfile=.tmp/branchLayout.mjs && node scripts/test-branch-layout.mjs"
+    "test:branch": "npx esbuild src/components/BranchBar.tsx --bundle --format=esm --define:import.meta.env={} --external:react --external:react-dom --outfile=.tmp/branchLayout.mjs && node scripts/test-branch-layout.mjs",
+    "test:slash": "npx esbuild src/features/composer/slashSkills.ts --bundle --format=esm --outfile=.tmp/slashSkills.mjs && node scripts/test-slash-skills.mjs"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",

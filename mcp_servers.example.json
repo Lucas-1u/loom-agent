@@ -28,6 +28,29 @@
       "read_tools": ["desktop_snapshot", "desktop_find", "desktop_get", "desktop_is",
                       "desktop_list_windows", "desktop_list_displays", "desktop_list_apps"],
       "timeout_s": 60
+    },
+    {
+      "_说明": "SolidWorks MCP 网关示例（默认 disabled；需按本机路径改 command/args）。sw_call_tool 配 gateway_guards 后：read-only 模式允许查询类内部工具（effect=read），拦截写入类内部工具。",
+      "id": "solidworks",
+      "command": "C:/path/to/python.exe",
+      "args": ["C:/path/to/solidworks-automation/mcp-server/server.py"],
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUNBUFFERED": "1"
+      },
+      "enabled": false,
+      "trust": "prompt",
+      "read_tools": ["sw_search_tools", "sw_describe_tool", "sw_call_tool"],
+      "gateway_guards": {
+        "sw_call_tool": {
+          "target_arg": "name",
+          "describe_tool": "sw_describe_tool",
+          "search_tool": "sw_search_tools",
+          "read_effects": ["read"],
+          "default_effect": "write"
+        }
+      },
+      "timeout_s": 120
     }
   ]
 }

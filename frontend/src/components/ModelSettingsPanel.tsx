@@ -19,8 +19,9 @@ import {
  *   ① **密钥不回显**：后端只给 `api_key_set: boolean`。所以密码框永远是空的，
  *      占位文字写「已设置（留空 = 不修改）」。想换就重填，想清空有单独按钮 ——
  *      不能用"填空 = 清空"这种语义，否则改个模型就会顺手把 key 抹掉。
- *   ② **不落盘**：配置只在后端进程内存里，重启回到 `.env`。所以界面上要说清楚
- *      「重启后回到 .env」，否则用户会以为存到磁盘了。
+ *   ② **密钥不落盘**：供应商/模型/密钥只在后端进程内存里，重启回到 `.env`；
+ *      但非敏感的「上下文长度」会自动持久化到本机（`sandbox/llm_prefs.json`），
+ *      重启后保持不变，「恢复默认」时会清除。
  *   ③ **只影响下一个任务**：正在跑的任务已经拿了自己的 adapter。保存后提示
  *      里明确写"对下一个任务生效"，避免"我改了怎么没反应"的困惑。
  */
@@ -44,6 +45,7 @@ export function ModelSettingsPanel({
   const [model, setModel] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [mainVision, setMainVision] = useState(false);
+  const [contextWindow, setContextWindow] = useState("128000");
   const firstFieldRef = useRef<HTMLSelectElement | null>(null);
 
   const load = useMemo(
@@ -57,6 +59,7 @@ export function ModelSettingsPanel({
         setModel(r.model);
         setApiKey("");
         setMainVision(Boolean(r.main_vision));
+        setContextWindow(String(r.context_window ?? 128000));
       } catch (e) {
         setLoadErr(describeErr(e));
       }
@@ -103,6 +106,15 @@ export function ModelSettingsPanel({
     setSaveErr(null);
     setNotice("");
     try {
+      const parsedCw = Number.parseInt(contextWindow.trim(), 10);
+      if (!Number.isFinite(parsedCw) || Number.isNaN(parsedCw) || parsedCw < 8000 || parsedCw > 2000000) {
+        setSaveErr({
+          field: "context_window",
+          note: "上下文长度需为 8,000 到 2,000,000 之间的整数（单位：tokens）",
+        });
+        setBusy(false);
+        return;
+      }
       const r = await updateLlmSettings({
         provider,
         base_url: baseUrl,
@@ -110,10 +122,12 @@ export function ModelSettingsPanel({
         // ★ 空串 = "不修改"，后端就是这么理解的（见 update() 的注释）
         api_key: apiKey.trim() || undefined,
         main_vision: mainVision,
+        context_window: parsedCw,
       });
       setData(r);
       setApiKey("");
       setMainVision(Boolean(r.main_vision));
+      setContextWindow(String(r.context_window ?? parsedCw));
       setNotice("已保存，对下一个任务生效");
       onSaved(r);
     } catch (e) {
@@ -136,6 +150,7 @@ export function ModelSettingsPanel({
       setModel(r.model);
       setApiKey("");
       setMainVision(Boolean(r.main_vision));
+      setContextWindow(String(r.context_window ?? 128000));
       setNotice("已恢复为启动时的配置（.env）");
       onSaved(r);
     } catch (e) {
@@ -154,6 +169,7 @@ export function ModelSettingsPanel({
       setData(r);
       setApiKey("");
       setMainVision(Boolean(r.main_vision));
+      setContextWindow(String(r.context_window ?? 128000));
       setNotice("API Key 已清空");
       onSaved(r);
     } catch (e) {
@@ -283,11 +299,89 @@ export function ModelSettingsPanel({
                   placeholder="auto/deepseek-v4.1-flash"
                   className="w-full rounded-md border border-ink-700 bg-ink-850 px-2.5 py-1.5 font-mono text-[12px] text-slate-200 outline-none transition-colors hover:border-ink-600 focus:border-tone-cyan/50"
                 />
-                <datalist id="llm-model-options">
-                  {(data.preset_models ?? []).map((m) => (
-                    <option key={m} value={m} />
-                  ))}
-                </datalist>
+                {(() => {
+                  const opts =
+                    provider === data.provider
+                      ? (data.preset_models ?? preset?.models ?? [])
+                      : (preset?.models ?? []);
+                  return (
+                    <>
+                      <datalist id="llm-model-options">
+                        {opts.map((m) => (
+                          <option key={m} value={m} />
+                        ))}
+                      </datalist>
+                      {opts.length > 0 && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          {opts.map((m) => {
+                            const active = model.trim() === m;
+                            return (
+                              <button
+                                key={m}
+                                type="button"
+                                onClick={() => {
+                                  setModel(m);
+                                  setSaveErr(null);
+                                }}
+                                className={
+                                  active
+                                    ? "rounded border border-tone-cyan/50 bg-tone-cyan/15 px-2 py-0.5 font-mono text-[11px] text-tone-cyan"
+                                    : "rounded border border-ink-700 bg-ink-850 px-2 py-0.5 font-mono text-[11px] text-slate-400 transition-colors hover:border-ink-600 hover:text-slate-200"
+                                }
+                              >
+                                {m}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </Field>
+
+              {/* ---- 上下文长度（用户自定，tokens） ---- */}
+              <Field
+                label="上下文长度（tokens）"
+                error={errFor(saveErr, "context_window")}
+                hint={contextWindowHint(contextWindow)}
+              >
+                <input
+                  type="number"
+                  min={8000}
+                  max={2000000}
+                  step={1000}
+                  value={contextWindow}
+                  onChange={(e) => setContextWindow(e.target.value)}
+                  placeholder="128000"
+                  className="w-full rounded-md border border-ink-700 bg-ink-850 px-2.5 py-1.5 font-mono text-[12px] text-slate-200 outline-none transition-colors hover:border-ink-600 focus:border-tone-cyan/50"
+                />
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  {CONTEXT_WINDOW_SHORTCUTS.map((opt) => {
+                    const active = Number.parseInt(contextWindow.trim(), 10) === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => {
+                          setContextWindow(String(opt.value));
+                          setSaveErr(null);
+                        }}
+                        className={
+                          active
+                            ? "rounded border border-tone-cyan/50 bg-tone-cyan/15 px-2 py-0.5 font-mono text-[11px] text-tone-cyan"
+                            : "rounded border border-ink-700 bg-ink-850 px-2 py-0.5 font-mono text-[11px] text-slate-400 transition-colors hover:border-ink-600 hover:text-slate-200"
+                        }
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                  按你当前模型的真实上下文窗口自行填写；当 API 返回的真实{" "}
+                  <span className="font-mono">prompt_tokens</span> 达到约 80% 时自动触发压缩。
+                </p>
               </Field>
 
               {/* ---- 视觉能力（思考 + 多模态统一） ---- */}
@@ -329,6 +423,9 @@ export function ModelSettingsPanel({
                       纯文本
                     </span>
                   )}
+                  <span className="ml-2 rounded bg-ink-800 px-1.5 py-0.5 font-mono text-slate-300">
+                    上下文 {formatContextWindow(data.context_window)}
+                  </span>
                   {data.overridden && (
                     <span className="ml-2 rounded bg-tone-amber/15 px-1.5 py-0.5 text-tone-amber">
                       已改动
@@ -339,12 +436,16 @@ export function ModelSettingsPanel({
                   默认值来自{" "}
                   <span className="font-mono text-slate-400">.env</span>：
                   <span className="ml-1 font-mono text-slate-400">
-                    {data.default.provider} / {data.default.model}
+                    {data.default.provider} / {data.default.model} ·{" "}
+                    {formatContextWindow(data.default.context_window)}
                   </span>
                 </div>
                 <div className="mt-1">
-                  ⚠ 配置只保存在后端内存里，<b className="text-slate-400">重启后回到 .env</b>
-                  ；密钥不会回显，也不会写入磁盘。
+                  ⚠ 供应商 / 模型 / 密钥只保存在后端内存里，
+                  <b className="text-slate-400">重启后回到 .env</b>
+                  （密钥不会回显或写入磁盘）；
+                  <b className="text-slate-400">上下文长度</b>
+                  会自动保存到本机，重启后保持不变。
                 </div>
               </div>
 
@@ -397,6 +498,30 @@ export function ModelSettingsPanel({
 // --------------------------------------------------------------------------- //
 // 小工具
 // --------------------------------------------------------------------------- //
+
+const CONTEXT_WINDOW_SHORTCUTS: { label: string; value: number }[] = [
+  { label: "32K", value: 32000 },
+  { label: "64K", value: 64000 },
+  { label: "128K", value: 128000 },
+  { label: "200K", value: 200000 },
+  { label: "512K", value: 512000 },
+  { label: "1M", value: 1000000 },
+];
+
+function formatContextWindow(tokens?: number): string {
+  if (!tokens || tokens <= 0) return "128K";
+  if (tokens >= 1000000 && tokens % 1000000 === 0) return `${tokens / 1000000}M`;
+  if (tokens >= 1000 && tokens % 1000 === 0) return `${tokens / 1000}K`;
+  return `${tokens.toLocaleString()} tok`;
+}
+
+function contextWindowHint(raw: string): string {
+  const n = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(n) || Number.isNaN(n) || n < 8000 || n > 2000000) {
+    return "范围 8,000 ~ 2,000,000";
+  }
+  return `80% 压缩线 ≈ ${Math.floor(n * 0.8).toLocaleString()} tokens`;
+}
 
 function Field({
   label,

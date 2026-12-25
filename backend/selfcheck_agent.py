@@ -782,11 +782,12 @@ async def test_skills(sb: Sandbox) -> None:
         check(skill.root.replace("\\", "/") in rendered, "渲染结果带绝对目录（脚本能直接跑）")
 
         tok_skill = SkillLibrary.from_roots([ResolvedRoot(tmp, "测试")])
-        tok_skill.skills["good"].body = "cd $SKILL_DIR && cd <SKILL_ROOT>"
+        tok_skill.skills["good"].body = "cd $SKILL_DIR && cd <SKILL_ROOT> && python SKILL_DIR/scripts/go.py && cd {baseDir}/scripts"
         out = render_skill(tok_skill.skills["good"])
-        check("$SKILL_DIR" not in out and "<SKILL_ROOT>" not in out,
-              "★★ 正文里的 $SKILL_DIR / <SKILL_ROOT> 被替换成真实路径")
-        check(out.count(skill.root.replace("\\", "/")) >= 2, "两个占位符都换成了同一目录")
+        check("$SKILL_DIR" not in out and "<SKILL_ROOT>" not in out
+              and "SKILL_DIR/" not in out and "{baseDir}" not in out,
+              "★★ 正文里的 $SKILL_DIR / <SKILL_ROOT> / SKILL_DIR/ / {baseDir} 均被替换成真实路径")
+        check(out.count(skill.root.replace("\\", "/")) >= 4, "四个占位符都换成了同一目录")
 
         _, err = lib.load("nope")
         check("good" in err, "未知名 → 错误里列出可用技能")
@@ -847,7 +848,7 @@ async def test_skills(sb: Sandbox) -> None:
             events = collect(bus)
             core = AgentCore(adapter, build_default_registry(),
                              config=AgentConfig(max_turns=4, min_evidence=0, skills=cfg,
-                                                use_reflect_phase=False), bus=bus)
+                                                use_plan_phase=True, use_reflect_phase=False), bus=bus)
             st = await core.run("按项目技能做一遍", workspace=ws)
 
             check(st.status.value == "done", f"带技能的任务正常收尾（{st.status.value}）")
@@ -872,6 +873,56 @@ async def test_skills(sb: Sandbox) -> None:
         await core2.run("随便看看", workspace=sb.dir)
         check("# 可用技能" not in core2._system_prompt,
               "★ 没有技能时不加空目录节（提示词不膨胀）")
+
+        # ---- A8 共享目录 + `/skill` 斜杠显式预载入 + 绕过 fast-path ----
+        from backend.skills import parse_slash_skills
+
+        shared_dir = _os.path.join(tmp, "shared_skills")
+        _os.makedirs(shared_dir, exist_ok=True)
+        _write_skill(
+            shared_dir,
+            "solidworks-automation",
+            desc="SolidWorks CAD 自动化技能",
+            body="先跑 `python SKILL_DIR/scripts/sw_preflight.py`",
+        )
+        cfg_s = SkillsConfig(
+            builtin_dir="", user_dir="", shared_dirs=[shared_dir], dirs=[], project_dir=".loom/skills",
+        )
+        lib_s = SkillLibrary.from_config(cfg_s, workspace=tmp)
+        check("solidworks-automation" in lib_s.names
+              and lib_s.get("solidworks-automation").source == "共享级",
+              "★ shared_dirs 技能被扫描并标注为「共享级」")
+        picked, rest_goal = parse_slash_skills("/solidworks-automation 画个法兰盘", lib_s)
+        check([s.name for s in picked] == ["solidworks-automation"] and rest_goal == "画个法兰盘",
+              "★ parse_slash_skills 正确解析 `/skill-name` 与正文")
+        picked_unk, rest_unk = parse_slash_skills("/api/health 检查下", lib_s)
+        check(picked_unk == [] and rest_unk == "/api/health 检查下",
+              "★ 非技能路径 `/api/health` 不误当成技能")
+
+        core3 = AgentCore(
+            FakeAdapter([
+                ModelReply(content="先按预载入技能计划执行。"),
+                ModelReply(tool_calls=[ToolCall(
+                    id="c_slash", name="list_files", arguments={"path": "."},
+                    arguments_raw='{"path":"."}',
+                )]),
+                ModelReply(content="已完成查看并按技能处理。"),
+            ]),
+            build_default_registry(),
+            config=AgentConfig(max_turns=4, min_evidence=1, skills=cfg_s,
+                               use_reflect_phase=False, fast_path=True),
+            bus=EventBus(),
+        )
+        # 哪怕是极简口语请求，只要前缀带 `/solidworks-automation`，就不得进 chat fast-path 且直接预载正文
+        st3 = await core3.run("/solidworks-automation 你好，按流程做", workspace=sb.dir)
+        check(st3.status.value == "done", f"带 `/skill` 的任务正常完成（{st3.status.value}）")
+        check("# 用户显式指定的技能（已预载入）" in core3._system_prompt,
+              "★★ `/skill` 显式选中后，SKILL.md 正文直接预载入系统提示（无需先调 load_skill）")
+        check(shared_dir.replace("\\", "/") + "/solidworks-automation/scripts/sw_preflight.py"
+              in core3._system_prompt,
+              "★ 预载入正文的 `SKILL_DIR/` 已展开为真实绝对路径")
+        check(not core3._is_fast_path(st3) and st3.budgets.min_evidence == 1,
+              "★ 显式 `/skill` 不会掉入 chat fast-path，保留规划与证据门禁")
     finally:
         import shutil as _shutil
 
@@ -1346,11 +1397,18 @@ async def test_context(sb: Sandbox) -> None:
     check("至少需要 1 条" in reminder, "★ 把 min_evidence 约束写进提示词（避免模型白跑一轮）")
     check(msgs[-1].role == "system", "进度提醒在最后（离回答最近）")
 
-    # ---- 低轮次警告 ----
+    # ---- 高轮次/高调用数下绝不向模型泄露预算上限或倒计时警告 ----
     st.turn = 19
     st.budgets.max_turns = 20
+    st.budgets.max_tool_calls = 40
+    st.budgets.tool_calls_used = 38
+    st.budget_max_extensions = 0
     msgs2 = cb.build(st, system_prompt="SYS", history=[])
-    check(any("剩余轮次不多" in m.content for m in msgs2), "★ 轮次将尽时给出显式警告")
+    prog2 = [m.content for m in msgs2 if "# 当前进度" in m.content][0]
+    check(
+        all(tok not in prog2 for tok in ("/ 20", "/ 40", "剩余轮次", "剩余工具", "请优先收敛", "自动续期预算")),
+        "★ 高轮次与高工具调用下不向模型暴露任何预算上限或倒计时提示",
+    )
 
     # ---- 连续错误警告 ----
     st.consecutive_errors = 3
@@ -1422,7 +1480,7 @@ async def test_agent_loop(sb: Sandbox) -> None:
             ModelReply(content='{"progress":"已读到源码","next_action":"finish","done":true}'),
         ]
     )
-    cfg = AgentConfig(max_turns=10, min_evidence=1, reflect_mode="always")
+    cfg = AgentConfig(max_turns=10, min_evidence=1, reflect_mode="always", use_plan_phase=True)
     core = AgentCore(adapter, reg, config=cfg, bus=bus)
     events = collect(bus)
 
@@ -1527,7 +1585,7 @@ async def test_final_answer_synthesis(sb: Sandbox) -> None:
             ModelReply(content=REAL_ANSWER),
         ]
     )
-    cfg = AgentConfig(max_turns=10, min_evidence=1, reflect_mode="always")
+    cfg = AgentConfig(max_turns=10, min_evidence=1, reflect_mode="always", use_plan_phase=True)
     core = AgentCore(adapter, reg, config=cfg, bus=bus)
     events = collect(bus)
 
@@ -1584,7 +1642,7 @@ async def test_final_answer_synthesis(sb: Sandbox) -> None:
             ModelError("收尾调用模拟失败", kind="server_error", retryable=True),
         ]
     )
-    core2 = AgentCore(adapter2, reg, config=AgentConfig(max_turns=10, min_evidence=1, reflect_mode="always"), bus=bus2)
+    core2 = AgentCore(adapter2, reg, config=AgentConfig(use_plan_phase=True, max_turns=10, min_evidence=1, reflect_mode="always"), bus=bus2)
     events2 = collect(bus2)
     state2 = await core2.run("分析这个项目", workspace=sb.dir)
     await bus2.drain()
@@ -1622,7 +1680,7 @@ async def test_approval_in_loop(sb: Sandbox) -> None:
             ModelReply(content='{"progress":"已写入","next_action":"finish","done":true}'),
         ]
     )
-    core1 = AgentCore(adapter1, reg, config=AgentConfig(max_turns=6, min_evidence=0, reflect_mode="always"), bus=bus1)
+    core1 = AgentCore(adapter1, reg, config=AgentConfig(use_plan_phase=True, max_turns=6, min_evidence=0, reflect_mode="always"), bus=bus1)
     ev1 = collect(bus1)
 
     st1 = await core1.run("创建 hello.py", workspace=sb.dir)
@@ -1654,7 +1712,7 @@ async def test_termination(sb: Sandbox) -> None:
     # ---- 1. max_turns ----
     bus = EventBus()
     adapter = FakeAdapter([ModelReply(tool_calls=[tc(f"c{i}", "list_files", {"path": "."})]) for i in range(30)])
-    core = AgentCore(adapter, reg, config=AgentConfig(max_turns=3, use_reflect_phase=False, min_evidence=0), bus=bus)
+    core = AgentCore(adapter, reg, config=AgentConfig(max_turns=3, use_plan_phase=True, use_reflect_phase=False, min_evidence=0), bus=bus)
     ev = collect(bus)
     st = await core.run("无休止地列目录", workspace=sb.dir)
     await bus.drain()
@@ -1730,7 +1788,7 @@ async def test_termination(sb: Sandbox) -> None:
             ModelReply(content="根据目录内容，这是一个 Python 项目。"),
         ]
     )
-    core5 = AgentCore(adapter5, reg, config=AgentConfig(max_turns=8, min_evidence=1, use_reflect_phase=False), bus=bus5)
+    core5 = AgentCore(adapter5, reg, config=AgentConfig(use_plan_phase=True, max_turns=8, min_evidence=1, use_reflect_phase=False), bus=bus5)
     ev5 = collect(bus5)
     st5 = await core5.run("分析技术栈", workspace=sb.dir)
     await bus5.drain()
@@ -1748,7 +1806,7 @@ async def test_termination(sb: Sandbox) -> None:
             ModelReply(content="看完了。"),
         ]
     )
-    core6 = AgentCore(adapter6, reg, config=AgentConfig(max_turns=6, min_evidence=0, use_reflect_phase=False), bus=bus6)
+    core6 = AgentCore(adapter6, reg, config=AgentConfig(max_turns=6, min_evidence=0, use_plan_phase=True, use_reflect_phase=False), bus=bus6)
     ev6 = collect(bus6)
     st6 = await core6.run("不给计划的任务", workspace=sb.dir)
     await bus6.drain()
@@ -2403,7 +2461,7 @@ async def test_plan_truth(sb: Sandbox) -> None:
     bus = EventBus()
     core = AgentCore(
         adapter, build_default_registry(),
-        config=AgentConfig(max_turns=6, min_evidence=1, use_reflect_phase=False),
+        config=AgentConfig(max_turns=6, min_evidence=1, use_plan_phase=True, use_reflect_phase=False),
         bus=bus,
     )
     state = await core.run("改点东西", workspace=sb.dir)
@@ -2442,7 +2500,7 @@ async def test_plan_truth(sb: Sandbox) -> None:
     )
     core3 = AgentCore(
         adapter3, _gate_registry(stub),
-        config=AgentConfig(max_turns=8, min_evidence=1, use_reflect_phase=False),
+        config=AgentConfig(use_plan_phase=True, max_turns=8, min_evidence=1, use_reflect_phase=False),
         bus=EventBus(),
     )
     state3 = await core3.run("跑测试", workspace=sb.dir)
@@ -2464,7 +2522,7 @@ async def test_plan_truth(sb: Sandbox) -> None:
         #   max_turns=2 时 PLAN + ACT 就吃光了轮数，Policy 会在工具执行前
         #   以"预算耗尽"拒掉调用 —— 那测到的是另一条路径。
         #   这里让第一个工具真的跑完（步骤拿到证据），再用工具预算掐断任务。
-        config=AgentConfig(max_turns=3, max_tool_calls=1, min_evidence=1, use_reflect_phase=False),
+        config=AgentConfig(use_plan_phase=True, max_turns=3, max_tool_calls=1, min_evidence=1, use_reflect_phase=False),
         bus=EventBus(),
     )
     state4 = await core4.run("做三件事", workspace=sb.dir)
@@ -2502,7 +2560,7 @@ async def test_plan_truth(sb: Sandbox) -> None:
             ModelReply(content="（不该到这里）"),
         ]),
         reg5,
-        config=AgentConfig(max_turns=8, min_evidence=1, use_reflect_phase=False),
+        config=AgentConfig(use_plan_phase=True, max_turns=8, min_evidence=1, use_reflect_phase=False),
         bus=EventBus(),
     )
     holder.append(core5)
@@ -2925,7 +2983,7 @@ async def test_scope_audit(sb: Sandbox) -> None:
             ModelReply(content="改不了，被拦了。"),
         ]),
         reg5,
-        config=AgentConfig(max_turns=6, min_evidence=1, use_reflect_phase=False),
+        config=AgentConfig(max_turns=6, min_evidence=1, use_plan_phase=True, use_reflect_phase=False),
         bus=EventBus(),
     )
     st5c = await core5.run("改一下 src/secret.py", workspace=sb.dir, forbidden_paths=["src/secret.py"])
@@ -3033,6 +3091,9 @@ async def main() -> int:
         await test_async_audit_nonblocking(sb)
         await test_arch_boundaries_and_core_slimming(sb)
         await test_view_image_and_unified_vision(sb)
+        await test_ux_repeat_reset_and_audit_ignore(sb)
+        await test_budget_proactive_multi_extension(sb)
+        await test_persistent_todo_progress_anchor(sb)
     finally:
         sb.cleanup()
 
@@ -3277,7 +3338,7 @@ async def test_evidence_grading(sb: Sandbox) -> None:
             ModelReply(content="真的修好了。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=8, min_evidence=1, use_reflect_phase=False,
+        config=AgentConfig(use_plan_phase=True, max_turns=8, min_evidence=1, use_reflect_phase=False,
                            max_verification_retries=1),
         bus=EventBus(),
     )
@@ -3574,7 +3635,7 @@ async def test_final_answer_hygiene(sb: Sandbox) -> None:
             ModelReply(content="看完了：main.py 里只有一个 print。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=8, min_evidence=1, use_reflect_phase=False),
+        config=AgentConfig(use_plan_phase=True, max_turns=8, min_evidence=1, use_reflect_phase=False),
         bus=bus,
     )
     st = await core.run("看看 main.py", workspace=sb.dir)
@@ -3946,7 +4007,7 @@ async def test_compaction(sb: Sandbox) -> None:
             ModelReply(content="做完了：main.py 只有一个 print。"),
         ]),
         build_default_registry(),
-        config=AgentConfig(max_turns=8, min_evidence=0, use_reflect_phase=False,
+        config=AgentConfig(use_plan_phase=True, max_turns=8, min_evidence=0, use_reflect_phase=False,
                            compact_max_chars=400, compact_keep_turns=1),
         bus=bus4,
     )
@@ -4061,6 +4122,33 @@ async def test_compaction(sb: Sandbox) -> None:
     )
     check(need_old, "★ 早期可压缩轮次超 long_turn_chars → 正确触发压缩")
 
+    # ---- 用户自定 context_window（按真实 prompt_tokens 80% 触发，忽略思维链虚报）----
+    comp_cw = ContextCompactor(context_window=128_000, keep_recent_turns=2)
+    heavy_reasoning_msgs = [
+        M.system("sys"),
+        M.assistant("ok", reasoning="思" * 220_000),
+    ]
+    need_low_tok, _, _ = comp_cw.should_compact(
+        heavy_reasoning_msgs, history=heavy_reasoning_msgs[1:], last_prompt_tokens=65_890
+    )
+    need_high_tok, reason_high_tok, _ = comp_cw.should_compact(
+        heavy_reasoning_msgs, history=heavy_reasoning_msgs[1:], last_prompt_tokens=103_000
+    )
+    need_no_usage_reas, _, _ = comp_cw.should_compact(
+        heavy_reasoning_msgs, history=heavy_reasoning_msgs[1:], last_prompt_tokens=0
+    )
+    heavy_content_msgs = [M.system("sys"), M.tool_result("c1", "read_file", "A" * 270_000)]
+    need_no_usage_big, reason_est, _ = comp_cw.should_compact(
+        heavy_content_msgs, history=heavy_content_msgs[1:], last_prompt_tokens=0
+    )
+    check(
+        (not need_low_tok)
+        and need_high_tok and "真实上下文达到阈值" in reason_high_tok
+        and (not need_no_usage_reas)
+        and need_no_usage_big and "估算上下文达到阈值" in reason_est,
+        "★ 用户自定 context_window 按真实 prompt_tokens 80% 触发，且不因思维链字符虚报误压",
+    )
+
     tiny_hist = [
         M.assistant("a1"),
         M.tool_result("c1", "read_file", "x"),
@@ -4158,15 +4246,16 @@ async def test_budget_and_read_index(sb: Sandbox) -> None:
     check(verdict(AgentCore, st, "turns")["extend"] is False, "★ 重复读取同一文件 → 不续期")
     check(verdict(AgentCore, st, "turns")["label"] == "repeated_loop", "分类=repeated_loop")
 
-    # 诊断任务 → 不续期（诊断拖得久多半在原地打转）
+    # 诊断任务若也在有效推进 → 同样按进展续期（不再按意图白名单一刀切拒绝）
     st = mk("diagnostic", events=ev_ok)
-    check(verdict(AgentCore, st, "turns")["extend"] is False, "★ 诊断任务不续期")
+    check(verdict(AgentCore, st, "turns")["extend"] is True, "★ 有效进展的诊断任务按进展续期")
 
-    # ---- 1b. 秒数续期判定（第七批）：仍在推进且无循环/冲突就续，不限意图 ----
-    # 有效进展 → 秒数续期（不限意图：诊断/桌面长思考同样适用）
+    # ---- 1b. 秒数 / 工具调用续期判定：仍在推进且无循环/冲突/连错就续 ----
     st = mk("diagnostic", events=ev_ok)
     check(verdict(AgentCore, st, "seconds")["extend_seconds"] is True,
-          "★ 有效进展 → 秒数续期一次（不限意图）")
+          "★ 有效进展 → 秒数续期（不限意图）")
+    check(verdict(AgentCore, st, "tool_calls")["extend_tool_calls"] is True,
+          "★ 有效进展 → 工具调用预算续期")
 
     # 范围冲突 → 秒数不续期
     st = mk("repair", conflicts=True, events=ev_ok)
@@ -4178,11 +4267,11 @@ async def test_budget_and_read_index(sb: Sandbox) -> None:
     check(verdict(AgentCore, st, "seconds")["extend_seconds"] is False,
           "★ 重复循环 → 秒数不续期")
 
-    # 已续过（budget_extended=True）→ 秒数不再续（共用标志，只续一次）
+    # 已耗尽续期配额（budget_extended=True 且 extensions_used=0）→ 不再续
     st = mk("repair", events=ev_ok)
     st.budget_extended = True
     check(verdict(AgentCore, st, "seconds")["extend_seconds"] is False,
-          "★ 已续过 → 秒数不再续（共用 budget_extended，只续一次）")
+          "★ 续期配额耗尽 → 秒数不再续")
 
     # 停滞（无任何进展/证据/命令）→ 秒数不续期
     st = mk("repair")
@@ -4209,7 +4298,7 @@ async def test_budget_and_read_index(sb: Sandbox) -> None:
             ModelReply(content="读完了，修好并跑过测试。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=3, min_evidence=0, use_reflect_phase=False,
+        config=AgentConfig(use_plan_phase=True, max_turns=3, min_evidence=0, use_reflect_phase=False,
                            budget_extend_turns=10, budget_extend_enabled=True),
         bus=EventBus(),
     )
@@ -4284,7 +4373,7 @@ async def test_budget_and_read_index(sb: Sandbox) -> None:
         ModelReply(content="ok"),
     ])
     core5 = AgentCore(adapter, build_default_registry(),
-                      config=AgentConfig(max_turns=4, min_evidence=0), bus=EventBus())
+                      config=AgentConfig(use_plan_phase=True, max_turns=4, min_evidence=0), bus=EventBus())
     st5 = await core5.run("修复 pipeline 的口径问题", workspace=sb.dir)
     checks = [s.check for s in st5.plan]
     check(checks[0] == "change", f"★ 「修改源码」步骤 → change（{checks[0]}）")
@@ -4380,7 +4469,7 @@ async def test_m1_orchestrator_and_history(sb: Sandbox) -> None:
             ModelReply(content="读完了。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=5, min_evidence=0, use_reflect_phase=False),
+        config=AgentConfig(use_plan_phase=True, max_turns=5, min_evidence=0, use_reflect_phase=False),
         bus=EventBus(),
         history_sink=sink,
     )
@@ -4407,7 +4496,7 @@ async def test_m1_orchestrator_and_history(sb: Sandbox) -> None:
             ModelReply(content="读完了。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=5, min_evidence=0, use_reflect_phase=False),
+        config=AgentConfig(use_plan_phase=True, max_turns=5, min_evidence=0, use_reflect_phase=False),
         bus=EventBus(),
         history_sink=sink2,
     )
@@ -4457,7 +4546,7 @@ async def test_m1_orchestrator_and_history(sb: Sandbox) -> None:
             ModelReply(content="做完了。"),
         ]),
         build_default_registry(),
-        config=AgentConfig(max_turns=6, min_evidence=0, use_reflect_phase=False,
+        config=AgentConfig(use_plan_phase=True, max_turns=6, min_evidence=0, use_reflect_phase=False,
                            compact_max_chars=400, compact_keep_turns=1),
         bus=EventBus(),
         history_sink=sink3,
@@ -4492,7 +4581,7 @@ async def test_graph_engine(sb: Sandbox) -> None:
             ModelReply(content="g1.py 里定义了 hello = 1。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=6, min_evidence=0, use_reflect_phase=False,
+        config=AgentConfig(use_plan_phase=True, max_turns=6, min_evidence=0, use_reflect_phase=False,
                            orchestrator="graph"),
         bus=EventBus(),
     )
@@ -4514,7 +4603,7 @@ async def test_graph_engine(sb: Sandbox) -> None:
             ModelReply(content="完成：列了目录并读了 g1.py。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=8, min_evidence=0, use_reflect_phase=False,
+        config=AgentConfig(use_plan_phase=True, max_turns=8, min_evidence=0, use_reflect_phase=False,
                            orchestrator="graph"),
         bus=EventBus(),
     )
@@ -4533,7 +4622,7 @@ async def test_graph_engine(sb: Sandbox) -> None:
             ModelReply(content="写好了。"),
         ]),
         reg3,
-        config=AgentConfig(max_turns=6, min_evidence=0, use_reflect_phase=False,
+        config=AgentConfig(use_plan_phase=True, max_turns=6, min_evidence=0, use_reflect_phase=False,
                            orchestrator="graph"),
         bus=EventBus(),
     )
@@ -4549,7 +4638,7 @@ async def test_graph_engine(sb: Sandbox) -> None:
             ModelReply(content="还在继续。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=2, min_evidence=0, use_reflect_phase=False,
+        config=AgentConfig(use_plan_phase=True, max_turns=2, min_evidence=0, use_reflect_phase=False,
                            orchestrator="graph", budget_extend_turns=10),
         bus=EventBus(),
     )
@@ -4566,7 +4655,7 @@ async def test_graph_engine(sb: Sandbox) -> None:
             ModelReply(content="读完了。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=8, min_evidence=0, use_reflect_phase=False,
+        config=AgentConfig(use_plan_phase=True, max_turns=8, min_evidence=0, use_reflect_phase=False,
                            orchestrator="graph"),
         bus=EventBus(),
     )
@@ -4574,7 +4663,7 @@ async def test_graph_engine(sb: Sandbox) -> None:
     # ---- 取消（单元级）：budget 节点检查 cancel_event → END ----
     # （gather+sleep 在 FakeAdapter 下时序不稳定，直接测 budget 节点逻辑）
     core5 = AgentCore(FakeAdapter([]), reg,
-                      config=AgentConfig(max_turns=8, orchestrator="graph"), bus=EventBus())
+                      config=AgentConfig(use_plan_phase=True, max_turns=8, orchestrator="graph"), bus=EventBus())
     st5 = TaskState(goal="读 g1.py", workspace=sb.dir)
     core5._state = st5
     core5._cancel_event.set()
@@ -4598,7 +4687,7 @@ async def test_graph_engine(sb: Sandbox) -> None:
             ModelReply(content="真的修好了。"),
         ]),
         reg6,
-        config=AgentConfig(max_turns=8, min_evidence=0, use_reflect_phase=False,
+        config=AgentConfig(use_plan_phase=True, max_turns=8, min_evidence=0, use_reflect_phase=False,
                            orchestrator="graph", max_verification_retries=1),
         bus=EventBus(),
     )
@@ -4616,7 +4705,7 @@ async def test_graph_engine(sb: Sandbox) -> None:
             ModelReply(content="ok"),
         ]),
         build_default_registry(),
-        config=AgentConfig(max_turns=4, min_evidence=0, orchestrator="graph"),
+        config=AgentConfig(use_plan_phase=True, max_turns=4, min_evidence=0, orchestrator="graph"),
         bus=EventBus(),
     )
     async def _boom(state):
@@ -4641,7 +4730,7 @@ async def test_graph_engine(sb: Sandbox) -> None:
             ModelReply(content="g1.py 定义了 hello 变量。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=6, min_evidence=0, orchestrator="legacy"),
+        config=AgentConfig(use_plan_phase=True, max_turns=6, min_evidence=0, orchestrator="legacy"),
         bus=EventBus(),
     )
     st8 = await core8.run("读 g1.py", workspace=sb.dir)
@@ -4658,7 +4747,7 @@ async def test_graph_engine(sb: Sandbox) -> None:
             ModelReply(content="读完了。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=6, min_evidence=0, use_reflect_phase=False,
+        config=AgentConfig(use_plan_phase=True, max_turns=6, min_evidence=0, use_reflect_phase=False,
                            orchestrator="graph"),
         bus=EventBus(),
         history_sink=sink,
@@ -4762,7 +4851,7 @@ async def test_tool_chain_m21(sb: Sandbox) -> None:
             ModelReply(content="跑通了。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=8, min_evidence=0, use_reflect_phase=False,
+        config=AgentConfig(use_plan_phase=True, max_turns=8, min_evidence=0, use_reflect_phase=False,
                            orchestrator="graph"),
         bus=EventBus(),
     )
@@ -4786,7 +4875,7 @@ async def test_tool_chain_m21(sb: Sandbox) -> None:
             ModelReply(content="我不会写。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=10, min_evidence=0, use_reflect_phase=False,
+        config=AgentConfig(use_plan_phase=True, max_turns=10, min_evidence=0, use_reflect_phase=False,
                            orchestrator="graph", max_errors=2),
         bus=EventBus(),
     )
@@ -5118,7 +5207,7 @@ async def test_history_task_id_m21(sb: Sandbox) -> None:
             ModelReply(content="看完了。"),
         ]),
         reg,
-        config=AgentConfig(max_turns=6, min_evidence=0, use_reflect_phase=False),
+        config=AgentConfig(use_plan_phase=True, max_turns=6, min_evidence=0, use_reflect_phase=False),
         bus=EventBus(),
         history_sink=StoreHistorySink(store),
     )
@@ -5890,9 +5979,538 @@ async def test_view_image_and_unified_vision(sb: Sandbox) -> None:
             and img_users[0].images[0].path == os.path.realpath(str(png_path)),
             "★ main_vision=True 时 AgentCore 将 view_image 输出作为 ImageRef 注入主对话",
         )
+
+        # 7. ImageRef.to_part 自动将 BMP（如 SolidWorks 4.7MB 导图）无损转 PNG，
+        #    并将超限大图压缩转 JPEG，绝不把 image/bmp 直接发给大模型触发 HTTP 400
+        import base64
+        from PIL import Image as _PilImage
+        from backend.models.adapter import ImageRef
+
+        bmp_path = Path(ws) / "sw_view.bmp"
+        _PilImage.new("RGB", (800, 600), (210, 220, 230)).save(bmp_path, format="BMP")
+        bmp_raw_size = bmp_path.stat().st_size
+        bmp_part = ImageRef(path=str(bmp_path), mime="image/bmp", bytes=bmp_raw_size, label="SW BMP").to_part()
+        bmp_url = (bmp_part or {}).get("image_url", {}).get("url", "")
+        bmp_decoded = base64.b64decode(bmp_url.split(",", 1)[1]) if "," in bmp_url else b""
+
+        # 损坏的非安全格式（BMP）返回 None 降级为占位文本，避免触发 400
+        bad_bmp = Path(ws) / "broken.bmp"
+        bad_bmp.write_bytes(b"NOT_A_BMP")
+        bad_part = ImageRef(path=str(bad_bmp), mime="image/bmp", bytes=9, label="坏 BMP").to_part()
+
+        check(
+            bmp_url.startswith("data:image/png;base64,")
+            and bmp_decoded.startswith(b"\x89PNG\r\n\x1a\n")
+            and len(bmp_decoded) < bmp_raw_size // 10
+            and bad_part is None,
+            f"★ ImageRef.to_part 自动将 BMP 转码为紧凑 PNG（{bmp_raw_size} B → {len(bmp_decoded)} B），坏 BMP 安全降级",
+        )
     finally:
         shutil.rmtree(ws, ignore_errors=True)
         shutil.rmtree(outside, ignore_errors=True)
+
+
+async def test_ux_repeat_reset_and_audit_ignore(sb: Sandbox) -> None:
+    """[M-UX] 写操作重置重复计数，以及审计扫描跳过 Loom 运行时目录。"""
+    print("\n[M-UX] 写后重置重复熔断 & 审计跳过运行时目录")
+    import shutil
+    from backend.agent import audit_gate
+    from backend.agent.scope import scan_tree
+    from backend.agent.state import Budgets, TaskState, ToolEvent
+    from backend.config import IGNORED_DIR_NAMES
+
+    # 1. scan_tree & audit_gate 跳过 .loom_checkpoints / .loom_spill / .loom_backup
+    ws = tempfile.mkdtemp(prefix="loom_ux_audit_")
+    try:
+        (Path(ws) / "main.py").write_text("x = 1\n", encoding="utf-8")
+        baseline = scan_tree(ws)
+
+        for dname, fname in (
+            (".loom_checkpoints", "task_001_01.json"),
+            (".loom_spill", "big_out.txt"),
+            (".loom_backup", "main.py.bak"),
+        ):
+            p = Path(ws, dname, fname)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("runtime", encoding="utf-8")
+
+        (Path(ws) / "real_out.py").write_text("y = 2\n", encoding="utf-8")
+        after = scan_tree(ws)
+        audit, _ = audit_gate.compute_audit_sync(
+            workspace=ws,
+            baseline_files=baseline,
+            tool_paths={"real_out.py"},
+            allowed_paths=["."],
+            forbidden_paths=[],
+            constraints={},
+            intent="implement",
+            intent_confidence=0.9,
+        )
+        changed_paths = [c["path"] for c in audit["changed"]]
+        check(
+            changed_paths == ["real_out.py"]
+            and not audit["unattributed"]
+            and all(d in after or True for d in [])
+            and ".loom_checkpoints" in IGNORED_DIR_NAMES
+            and ".loom_spill" in IGNORED_DIR_NAMES
+            and ".loom_backup" in IGNORED_DIR_NAMES,
+            f"★ scan_tree 与 IGNORED_DIR_NAMES 忽略 .loom_checkpoints/.loom_spill/.loom_backup（changed={changed_paths}）",
+        )
+    finally:
+        shutil.rmtree(ws, ignore_errors=True)
+
+    # 2. clear_repeat_counts(keep_fingerprint=...) 只清其他调用计数、保留自身计数
+    st = TaskState(goal="test", workspace=sb.dir)
+    st.budgets = Budgets(max_same_call_repeat=2)
+    ev_cmd = st.record_tool_call("t1", "terminal", {"cmd": "pytest"}, ok=False, summary="fail 1")
+    st.record_tool_call("t2", "terminal", {"cmd": "pytest"}, ok=False, summary="fail 2")
+    check(st.should_break_repeat("terminal", {"cmd": "pytest"}), "写前重复 2 次会触发熔断")
+    ev_w = st.record_tool_call("w1", "edit_file", {"path": "a.py"}, ok=True, summary="ok")
+    st.clear_repeat_counts(keep_fingerprint=ev_w.fingerprint)
+    check(
+        not st.should_break_repeat("terminal", {"cmd": "pytest"})
+        and st.repeat_count("terminal", {"cmd": "pytest"}) == 0
+        and st.repeat_count("edit_file", {"path": "a.py"}) == 1,
+        "★ clear_repeat_counts 清零其他调用计数并保留自身指纹计数",
+    )
+
+    # 3. 端到端 AgentCore（max_same_call_repeat=2）：写文件交替重读不触发误熔断
+    ws2 = tempfile.mkdtemp(prefix="loom_ux_repeat_")
+    try:
+        Path(ws2, "a.txt").write_text("v0", encoding="utf-8")
+        reg = build_default_registry()
+        ad_alt = FakeAdapter([
+            ModelReply(tool_calls=[tc("r1", "read_file", {"path": "a.txt"})]),
+            ModelReply(tool_calls=[tc("w1", "write_file", {"path": "a.txt", "content": "v1"})]),
+            ModelReply(tool_calls=[tc("r2", "read_file", {"path": "a.txt"})]),
+            ModelReply(tool_calls=[tc("w2", "write_file", {"path": "a.txt", "content": "v2"})]),
+            ModelReply(tool_calls=[tc("r3", "read_file", {"path": "a.txt"})]),
+            ModelReply(content="三轮改读均成功"),
+        ])
+        bus_alt = EventBus()
+        ev_alt = collect(bus_alt)
+        core_alt = AgentCore(
+            ad_alt, reg,
+            config=AgentConfig(
+                max_turns=10, max_same_call_repeat=2,
+                use_plan_phase=False, use_reflect_phase=False, min_evidence=1,
+            ),
+            bus=bus_alt,
+        )
+        st_alt = await core_alt.run("改写并读取 a.txt", workspace=ws2)
+        await bus_alt.drain()
+        alt_denies = [e for e in ev_alt if e.type == EventType.TOOL_RESULT.value and not e.data["ok"]]
+        check(
+            st_alt.status == TaskStatus.DONE and not alt_denies and Path(ws2, "a.txt").read_text(encoding="utf-8") == "v2",
+            f"★ 写文件后交替同参重读 3 次不触发误熔断（status={st_alt.status.value}）",
+        )
+
+        # 对照：连续三次完全相同的 write_file 仍被 max_same_call_repeat=2 拦住
+        same_write = ModelReply(tool_calls=[tc("ws", "write_file", {"path": "a.txt", "content": "same"})])
+        ad_same = FakeAdapter([same_write, same_write, same_write, ModelReply(content="stopped")])
+        bus_same = EventBus()
+        ev_same = collect(bus_same)
+        core_same = AgentCore(
+            ad_same, reg,
+            config=AgentConfig(
+                max_turns=8, max_same_call_repeat=2,
+                use_plan_phase=False, use_reflect_phase=False, min_evidence=0,
+            ),
+            bus=bus_same,
+        )
+        st_same = await core_same.run("重复写同内容", workspace=ws2)
+        await bus_same.drain()
+        same_denies = [e for e in ev_same if e.type == EventType.TOOL_RESULT.value and not e.data["ok"]]
+        check(
+            any("重复" in (e.data.get("error") or {}).get("message", "") for e in same_denies),
+            f"★ 连续三次完全相同的 write_file 仍被重复熔断正常拦截（denies={len(same_denies)}）",
+        )
+    finally:
+        shutil.rmtree(ws2, ignore_errors=True)
+
+
+async def test_budget_proactive_multi_extension(sb: Sandbox) -> None:
+    """[M-BUDGET] 临近阈值多轴联动预续期、有限多次续期与收敛提示门控。"""
+    print("\n[M-BUDGET] 临近阈值多轴联动预续期 & 进度收敛提示门控")
+    import time
+    from backend.agent.context import ContextBuilder
+    from backend.agent.intent import classify_intent
+    from backend.agent.state import Budgets, TaskState, ToolEvent
+    render_progress = ContextBuilder.render_progress
+
+    # 1. CAD 建模 / 续跑任务不再被误判成 diagnostic / unknown
+    r_cad = classify_intent("根据工程图完成 SolidWorks 3D 零件建模并导出 step 文件")
+    r_cont = classify_intent("请继续完成任务")
+    check(
+        r_cad.intent == "implementation" and r_cont.intent == "implementation",
+        f"★ 建模与续跑识别为 implementation（cad={r_cad.intent}, cont={r_cont.intent}）",
+    )
+
+    # 2. TaskState.to_dict / from_dict 保留多次续期字段
+    st_ser = TaskState(goal="x", workspace=sb.dir, budget_extended=True,
+                       budget_extensions_used=2, budget_max_extensions=3, budget_reason="r")
+    st_rt = TaskState.from_dict(st_ser.to_dict())
+    check(
+        st_rt.budget_extensions_used == 2 and st_rt.budget_max_extensions == 3
+        and st_rt.can_extend_budget() is True,
+        "★ TaskState 序列化/恢复保留 budget_extensions_used 与 budget_max_extensions",
+    )
+
+    # 3. render_progress 始终对模型隐藏预算上限、轮次序号、倒计时与续期状态
+    st_prog = TaskState(goal="g", workspace=sb.dir)
+    st_prog.budgets = Budgets(max_turns=20, max_tool_calls=40)
+    st_prog.turn = 18
+    st_prog.budgets.tool_calls_used = 36
+    st_prog.record_tool_call("ev1", "read_file", {"path": "a.py"}, ok=True, summary="ok")
+    st_prog.read_index = [{"path": "a.py", "hash": "abc", "turn": 18, "lines": 10, "in_context": True}]
+    st_prog.budget_max_extensions = -1
+    txt_unlimited = render_progress(st_prog)
+    st_prog.budget_max_extensions = 0
+    txt_exhausted = render_progress(st_prog)
+    _forbidden_budget_tokens = (
+        "/ 20", "/ 40", "剩余轮次", "剩余工具", "请优先收敛", "自动续期预算",
+        "第 18 轮", "第18轮", "当前处于第",
+    )
+    check(
+        "# 当前进度" in txt_unlimited and "至少需要" in txt_unlimited
+        and "# 当前进度" in txt_exhausted and "至少需要" in txt_exhausted
+        and all(tok not in txt_unlimited for tok in _forbidden_budget_tokens)
+        and all(tok not in txt_exhausted for tok in _forbidden_budget_tokens),
+        "★ 无论是否允许续期，render_progress 均不向模型暴露预算上限、轮次序号、倒计时或收敛提示",
+    )
+
+    # 4. 临近阈值多轴联动预续期（turns + tool_calls + seconds 同步扩容，且最多续 max_extensions 次）
+    core_p = AgentCore(
+        FakeAdapter([]),
+        build_default_registry(),
+        config=AgentConfig(
+            max_turns=10, max_tool_calls=20, max_seconds=120.0,
+            budget_extend_turns=10, budget_extend_tool_calls=20,
+            budget_extend_seconds=180.0, budget_max_extensions=2,
+            budget_extend_enabled=True,
+        ),
+        bus=EventBus(),
+    )
+    st_p = TaskState(goal="建模", workspace=sb.dir)
+    st_p.budgets = Budgets(max_turns=10, max_tool_calls=20, max_seconds=120.0)
+    st_p.budget_max_extensions = 2
+    st_p.turn = 8                   # 剩余 2 轮 <= 3 -> 触发 turns 预续期
+    st_p.budgets.tool_calls_used = 15  # 剩余 5 次 <= 10 -> 联动扩 tool_calls
+    st_p.started_at = time.time() - 80.0  # 剩余 40s <= 90 -> 联动扩 seconds
+    for i in range(3):
+        st_p.record_tool_call(f"p{i}", "read_file", {"path": f"f{i}.py"}, ok=True, summary="ok")
+
+    act1, _ = core_p._pre_turn_check(st_p)
+    check(
+        act1 == "proceed"
+        and st_p.budget_extensions_used == 1
+        and st_p.budgets.max_turns == 20
+        and st_p.budgets.max_tool_calls == 40
+        and st_p.budgets.max_seconds == 300.0
+        and "第 1/2 次预续期" in st_p.budget_reason,
+        f"★ 临近阈值触发第 1 次三轴联动预续期（turns={st_p.budgets.max_turns}, tc={st_p.budgets.max_tool_calls}, sec={st_p.budgets.max_seconds}）",
+    )
+
+    # 第 2 次：tool_calls 接近上限（35/40）触发预续期
+    st_p.budgets.tool_calls_used = 35
+    act2, _ = core_p._pre_turn_check(st_p)
+    check(
+        act2 == "proceed"
+        and st_p.budget_extensions_used == 2
+        and st_p.budgets.max_tool_calls == 60
+        and st_p.can_extend_budget() is False,
+        f"★ 第 2 次按 tool_calls 预续期并封顶配额（tc={st_p.budgets.max_tool_calls}）",
+    )
+
+    # 配额用尽后真正超 tool_calls → 正常拦截并 budget_tool_calls
+    st_p.budgets.tool_calls_used = 60
+    act3, reason3 = core_p._pre_turn_check(st_p)
+    check(
+        act3 == "stop" and reason3 == "budget_tool_calls" and st_p.status == TaskStatus.ABORTED,
+        f"★ 续期配额耗尽后超工具上限明确中止（{(act3, reason3)}）",
+    )
+
+    # 5. 连续错误 >= 3 或 disabled 禁止预续期
+    st_err = TaskState(goal="建模", workspace=sb.dir)
+    st_err.budgets = Budgets(max_turns=10, max_tool_calls=20, max_errors=5)
+    st_err.budget_max_extensions = 3
+    st_err.turn = 8
+    for i in range(3):
+        st_err.record_tool_call(f"e{i}", "read_file", {"path": f"g{i}.py"}, ok=True, summary="ok")
+    st_err.consecutive_errors = 3  # 必须放在 record_tool_call(ok=True) 之后，因为 ok=True 会清零连续失败计数
+    act_err, _ = core_p._pre_turn_check(st_err)
+    check(
+        act_err == "proceed" and st_err.budget_extensions_used == 0 and st_err.budgets.max_turns == 10,
+        "★ 连续错误 >= 3 时拒绝预续期（只续有健康推进的任务）",
+    )
+
+    # 6. 默认 -1 模式：只要还在推进就一直连续续期（突破 3 次限制），停滞/循环照旧拦
+    core_unlim = AgentCore(
+        FakeAdapter([]),
+        build_default_registry(),
+        config=AgentConfig(
+            max_turns=10, max_tool_calls=20, max_seconds=120.0,
+            budget_extend_turns=10, budget_extend_tool_calls=20,
+            budget_extend_seconds=180.0, budget_extend_enabled=True,
+        ),
+        bus=EventBus(),
+    )
+    st_u = TaskState(goal="长程任务", workspace=sb.dir)
+    st_u.budgets = Budgets(max_turns=10, max_tool_calls=20, max_seconds=120.0)
+    for i in range(4):
+        st_u.record_tool_call(f"u{i}", "read_file", {"path": f"m{i}.py"}, ok=True, summary="ok")
+    for k in range(5):
+        st_u.turn = st_u.budgets.max_turns - 1
+        st_u.budgets.tool_calls_used = st_u.budgets.max_tool_calls - 2
+        act_u, _ = core_unlim._pre_turn_check(st_u)
+        assert act_u == "proceed"
+    check(
+        core_unlim.config.budget_max_extensions == -1
+        and st_u.budget_max_extensions == -1
+        and st_u.budget_extensions_used == 5
+        and st_u.can_extend_budget() is True
+        and st_u.budgets.max_turns == 60
+        and st_u.budgets.max_tool_calls == 120
+        and "第 5 次预续期" in st_u.budget_reason
+        and "/-1" not in st_u.budget_reason,
+        f"★ 默认有进展无限续期模式连续 5 次畅通（turns={st_u.budgets.max_turns}, tc={st_u.budgets.max_tool_calls}, reason={st_u.budget_reason}）",
+    )
+    # 陷入重复循环后立即刹停续期
+    for j in range(4):
+        st_u.record_tool_call(f"dup{j}", "read_file", {"path": "same.py"}, ok=True, summary="ok")
+    st_u.turn = st_u.budgets.max_turns - 1
+    core_unlim._pre_turn_check(st_u)
+    check(
+        st_u.budget_extensions_used == 5 and st_u.budgets.max_turns == 60,
+        "★ 无限续期模式下陷入重复循环仍立即拒续",
+    )
+
+    # 7. GraphTaskEngine.compute_recursion_limit 覆盖续期与无限模式，不再被固定 160 误杀
+    from backend.agent.graph_engine import GraphTaskEngine
+    eng = GraphTaskEngine(core_unlim)
+    st_lim = TaskState(goal="g", workspace=sb.dir)
+    st_lim.budgets = Budgets(max_turns=20)
+    st_lim.budget_max_extensions = -1
+    lim_unlim = eng.compute_recursion_limit(st_lim)
+    st_lim.budget_max_extensions = 0
+    st_lim.budgets.max_turns = 0
+    lim_desktop = eng.compute_recursion_limit(st_lim)
+    st_lim.budgets.max_turns = 20
+    st_lim.budget_max_extensions = 3
+    lim_finite = eng.compute_recursion_limit(st_lim)
+    st_lim.budget_max_extensions = 0
+    lim_noext = eng.compute_recursion_limit(st_lim)
+    check(
+        lim_unlim == 10_000 and lim_desktop == 10_000 and lim_finite == 400 and lim_noext == 256,
+        f"★ GraphTaskEngine recursion_limit 适配无限/桌面/有限续期（{lim_unlim}/{lim_desktop}/{lim_finite}/{lim_noext}）",
+    )
+
+    # 8. 轮内长思考跨过 seconds 上限时，_one_tool_call 在 Policy 之前自动续期，不误报预算耗尽
+    st_mid = TaskState(goal="建模", workspace=sb.dir)
+    st_mid.budgets = Budgets(max_turns=20, max_tool_calls=40, max_seconds=120.0)
+    st_mid.turn = 5
+    for i in range(3):
+        st_mid.record_tool_call(f"m{i}", "read_file", {"path": f"p{i}.py"}, ok=True, summary="ok")
+    st_mid.started_at = time.time() - 350.0  # 模拟单次长思考直接越界超过一个续期步长
+    res_mid = await core_unlim._one_tool_call(st_mid, tc("mid_1", "list_files", {"path": "."}))
+    check(
+        res_mid is not None and res_mid.ok
+        and st_mid.budget_extensions_used == 1
+        and st_mid.budgets.max_seconds >= st_mid.elapsed_s + 150.0,
+        f"★ 轮内超时在 Policy 之前自动续期并正常执行工具（ok={res_mid.ok if res_mid else None}, max_s={st_mid.budgets.max_seconds:.1f}）",
+    )
+
+    # 9. 长任务偶发非连续报错超过 max_errors 不触发 budget_violation；仅连续失败 >= max_errors 熔断
+    st_nonconsec = TaskState(goal="长程任务", workspace=sb.dir)
+    st_nonconsec.budgets = Budgets(max_turns=50, max_tool_calls=100, max_errors=5)
+    for k in range(6):
+        st_nonconsec.record_tool_call(f"fail_{k}", "terminal", {"command": f"echo {k}"}, ok=False, summary="err")
+        st_nonconsec.record_tool_call(f"ok_{k}", "read_file", {"path": f"f{k}.py"}, ok=True, summary="ok")
+    check(
+        st_nonconsec.budgets.errors_used == 6
+        and st_nonconsec.consecutive_errors == 0
+        and st_nonconsec.budget_violation() is None,
+        "★ 全任务累计偶发报错超过 max_errors 不强杀，仅由连续失败熔断把关",
+    )
+
+    # 10. MCP 原生 instructions 按可见工具过滤注入 + 默认多图保留 8 张
+    from backend.config import BudgetConfig
+    from backend.mcp.client import DiscoveredTool
+    from backend.mcp.tool import McpTool
+    from backend.prompts.system import build_system_prompt
+    from backend.tools.registry import ToolRegistry
+
+    reg_mcp = ToolRegistry()
+    spec_sw = DiscoveredTool(
+        server_id="solidworks", name="sw_call_tool", description="sw",
+        input_schema={"type": "object", "properties": {}},
+        server_instructions="SolidWorks COM must be called serially.",
+    )
+    spec_sw2 = DiscoveredTool(
+        server_id="solidworks", name="sw_search_tools", description="sw search",
+        input_schema={"type": "object", "properties": {}},
+        server_instructions="SolidWorks COM must be called serially.",
+    )
+    spec_desk = DiscoveredTool(
+        server_id="agent_desktop", name="desktop_click", description="click",
+        input_schema={"type": "object", "properties": {}},
+        server_instructions="Desktop UIA automation.",
+    )
+    reg_mcp.register(McpTool(None, spec_sw, risk=RiskLevel.READ), group="mcp:solidworks")  # type: ignore[arg-type]
+    reg_mcp.register(McpTool(None, spec_sw2, risk=RiskLevel.READ), group="mcp:solidworks")  # type: ignore[arg-type]
+    reg_mcp.register(McpTool(None, spec_desk, risk=RiskLevel.WRITE), group="mcp:agent_desktop")  # type: ignore[arg-type]
+    inst_all = reg_mcp.mcp_instructions()
+    inst_ro = reg_mcp.readonly_view().mcp_instructions()
+    sys_with_mcp = build_system_prompt(workspace=sb.dir, mcp_instructions=inst_ro)
+    sys_no_mcp = build_system_prompt(workspace=sb.dir, mcp_instructions=[])
+    check(
+        len(inst_all) == 2
+        and inst_ro == [("solidworks", "SolidWorks COM must be called serially.")]
+        and "# 已接入 MCP 服务使用须知" in sys_with_mcp
+        and "SolidWorks COM must be called serially." in sys_with_mcp
+        and "Desktop UIA automation." not in sys_with_mcp
+        and "# 已接入 MCP 服务使用须知" not in sys_no_mcp
+        and BudgetConfig().image_keep_recent == 24
+        and ContextBuilder().keep_images == 24,
+        "★ MCP 原生 instructions 仅按当前可见工具注入、同 Server 去重且 image_keep_recent 默认升至 24",
+    )
+
+
+async def test_persistent_todo_progress_anchor(sb: Sandbox) -> None:
+    """[M-TODO] 长任务持久清单与进展锚点（update_todo / 序列化 / 压缩保留 / 防刷分）。"""
+    print("\n[M-TODO] 长任务持久清单与进展锚点")
+    from backend.agent import budget_policy
+    from backend.agent.compaction import build_state_block
+    from backend.agent.context import ContextBuilder
+    from backend.agent.state import TaskState
+    from backend.models.adapter import Message
+
+    # 1. 默认注册表与 readonly_view 均包含只读的 update_todo
+    reg = build_default_registry()
+    tool = reg.get("update_todo")
+    check(
+        tool is not None
+        and tool.risk.value == "read"
+        and "update_todo" in reg.readonly_view().names,
+        "★ update_todo 已注册在默认注册表与 readonly_view 中（RiskLevel.READ）",
+    )
+
+    # 2. 工具参数校验 + 写入/去重/清空
+    st = TaskState(goal="长程 CAD 建模", workspace=sb.dir)
+    ctx = make_context_standalone(sb.dir)
+    ctx.task_state = st
+
+    r_empty = await tool.run({}, ctx)
+    check(not r_empty.ok and r_empty.error["kind"] == "invalid_arguments", "空参数被拒")
+
+    r_bad = await tool.run({"todos": [{"content": "step1", "status": "bogus"}]}, ctx)
+    check(not r_bad.ok and r_bad.error["kind"] == "invalid_arguments", "非法 status 被拒")
+
+    r_ok1 = await tool.run(
+        {
+            "todos": [
+                {"content": "读图核对变量", "status": "done", "note": "A=221,B=211"},
+                {"content": "底板拉伸", "status": "in_progress"},
+            ],
+            "note": "中文模板用 前视基准面",
+        },
+        ctx,
+    )
+    await tool.run({"note": "中文模板用   前视基准面"}, ctx)  # 空白归一化去重
+    check(
+        r_ok1.ok
+        and len(st.todos) == 2
+        and st.todos[0].id == "t1"
+        and st.todos[0].status == "done"
+        and len(st.progress_notes) == 1,
+        f"★ update_todo 写入清单并去重进展笔记（summary={r_ok1.summary}）",
+    )
+
+    # 3. 序列化与兼容旧快照恢复
+    st_rt = TaskState.from_dict(st.to_dict())
+    st_old = TaskState.from_dict({"goal": "legacy", "workspace": sb.dir})
+    check(
+        len(st_rt.todos) == 2
+        and st_rt.todos[1].status == "in_progress"
+        and st_rt.progress_notes == ["中文模板用 前视基准面"]
+        and st_old.todos == []
+        and st_old.progress_notes == [],
+        "★ TaskState.to_dict/from_dict 完整保留 todos 与 progress_notes 且兼容旧快照",
+    )
+
+    # 4. ContextBuilder 锚定在尾部动态区（不破坏前序历史 KV 前缀）+ Compactor 状态块保留
+    cb = ContextBuilder(keep_images=2, sliding_compress=False)
+    hist = [Message.assistant("思考"), Message.tool_result("c1", "list_files", "a.py")]
+    st_no_todo = TaskState(goal=st.goal, workspace=sb.dir)
+    msgs_before = cb.build(st_no_todo, system_prompt="SYS", history=hist)
+    msgs_after = cb.build(st, system_prompt="SYS", history=hist)
+    # 对比动态尾部之前的所有消息前缀（含 system / user / history），必须逐字节一致
+    prefix_same = (
+        len(msgs_before) == len(msgs_after)
+        and all(
+            (m1.role, m1.content) == (m2.role, m2.content)
+            for m1, m2 in zip(msgs_before[:-1], msgs_after[:-1])
+        )
+    )
+    tail_txt = msgs_after[-1].content
+    blk = build_state_block(st)
+    check(
+        prefix_same
+        and "持久任务清单与进展锚点" in tail_txt
+        and "底板拉伸" in tail_txt
+        and "中文模板用 前视基准面" in tail_txt
+        and "## 持久任务清单" in blk
+        and "## 关键进展笔记" in blk
+        and "A=221,B=211" in blk,
+        "★★ 清单与笔记锚定在动态尾部（KV 前缀稳定），并在压缩状态块中完整保留",
+    )
+
+    # 5. 防刷分门控：只调 update_todo 不算真实观测证据，也不触发预算续期
+    st_game = TaskState(goal="修复问题", workspace=sb.dir)
+    for i in range(4):
+        st_game.record_tool_call(f"u{i}", "update_todo", {"note": f"n{i}"}, ok=True, summary="ok")
+    v_game = budget_policy.budget_verdict(st_game, "turns", extend_enabled=True)
+    check(
+        v_game["productive"] is False and v_game["extend"] is False,
+        "★ 只刷 update_todo 不能伪造进展以骗取预算续期",
+    )
+
+    # 6. 端到端：默认收敛到 update_todo（use_plan_phase=False）；仅调用 update_todo 无法绕过 min_evidence=1；
+    #    且 update_todo 实时同步到前端 plan 事件（in_progress -> doing）
+    bus_e2e = EventBus()
+    ev_e2e = collect(bus_e2e)
+    core_only_todo = AgentCore(
+        FakeAdapter([
+            ModelReply(tool_calls=[tc("td1", "update_todo", {
+                "todos": [
+                    {"content": "读图核对参数", "status": "done"},
+                    {"content": "建立实体模型", "status": "in_progress", "note": "进行中"},
+                ],
+                "note": "基准面用前视基准面",
+            })]),
+            ModelReply(content="我直接收尾。"),
+            ModelReply(tool_calls=[tc("lf1", "list_files", {"path": "."})]),
+            ModelReply(content="已查看工作区并完成。"),
+        ]),
+        build_default_registry(),
+        config=AgentConfig(max_turns=6, min_evidence=1, use_reflect_phase=False),
+        bus=bus_e2e,
+    )
+    st_e2e = await core_only_todo.run("检查工作区", workspace=sb.dir)
+    await bus_e2e.drain()
+    emitted_plans = [e.data for e in ev_e2e if e.type == EventType.PLAN.value]
+    check(
+        AgentConfig().use_plan_phase is False
+        and AgentConfig().image_keep_recent == 24
+        and st_e2e.status == TaskStatus.DONE
+        and len(st_e2e.todos) == 2
+        and len(emitted_plans) == 1
+        and emitted_plans[0]["steps"][1]["status"] == "doing"
+        and emitted_plans[0]["note"] == "基准面用前视基准面"
+        and st_e2e.budgets.tool_calls_used >= 2
+        and any(e.source == "list_files" for e in st_e2e.evidence_summary),
+        "★ 端到端：默认收敛到 update_todo（关闭前置 PLAN）、实时同步 plan 事件（doing）且不伪造观测证据",
+    )
 
 
 if __name__ == "__main__":

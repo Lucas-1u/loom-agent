@@ -58,6 +58,13 @@ export const ENDPOINTS = {
   llmSettings: "/api/settings/llm",
   llmSettingsReset: "/api/settings/llm/reset",
 
+  // ---- MCP（P3 §5.2）----
+  mcp: "/api/mcp",
+  mcpRestart: (id: string) => `/api/mcp/${encodeURIComponent(id)}/restart`,
+
+  // ---- Skills（`/` 斜杠选择器）----
+  skills: "/api/skills",
+
   // ---- 统计（对比表 #52）----
   stats: "/api/stats",
 

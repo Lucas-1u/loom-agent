@@ -38,12 +38,13 @@ loader 只认文件系统，不认识 Agent / 工具 / 提示词；library 也�
 两个模块都不 import agent/、tools/、server/ —— 保持叶子地位。
 """
 
-from .library import SkillLibrary, render_skill, render_skill_file
+from .library import SkillLibrary, parse_slash_skills, render_skill, render_skill_file
 from .loader import Skill, minimal_yaml, parse_frontmatter, scan_root
 
 __all__ = [
     "Skill",
     "SkillLibrary",
+    "parse_slash_skills",
     "scan_root",
     "parse_frontmatter",
     "minimal_yaml",

@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -125,6 +126,100 @@ def looks_binary(head: bytes) -> bool:
     return b"\x00" in head
 
 
+def normalize_rel_prefix(raw: str) -> str:
+    """规范化工作区相对路径前缀（统一 /，去掉首尾斜杠与 ./）。"""
+    s = (raw or "").replace("\\", "/").strip()
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.strip("/")
+    return "" if s in ("", ".") else s
+
+
+def load_ignore_patterns(workspace: str, filename: str = ".loomignore") -> tuple[str, ...]:
+    """
+    读取工作区根目录的 `.loomignore` 规则（供 discover / glob_files / grep_search 共享）。
+
+    支持：
+      - `#` 开头的注释与空行
+      - 末尾 `/` 表示目录及其所有子内容（如 `results/`）
+      - 相对前缀或 fnmatch 通配符（如 `*.step`、`work/**`、`results/loom_v1`）
+    """
+    ignore_path = Path(workspace) / filename
+    if not ignore_path.is_file():
+        return ()
+    try:
+        raw = ignore_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ()
+    patterns: list[str] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        s = s.replace("\\", "/")
+        while s.startswith("./"):
+            s = s[2:]
+        s = s.lstrip("/")
+        if s:
+            patterns.append(s)
+    return tuple(patterns)
+
+
+def is_ignored_rel(
+    rel: str,
+    patterns: Iterable[str],
+    *,
+    is_dir: bool = False,
+) -> bool:
+    """判断工作区相对路径 `rel` 是否被 `.loomignore` / exclude 规则命中（大小写不敏感）。"""
+    norm = normalize_rel_prefix(rel)
+    if not norm:
+        return False
+    norm_low = norm.lower()
+    parts = norm_low.split("/")
+    base = parts[-1]
+    for raw in patterns:
+        pat = (raw or "").replace("\\", "/").strip()
+        if not pat:
+            continue
+        while pat.startswith("./"):
+            pat = pat[2:]
+        pat = pat.lstrip("/").lower()
+        dir_only = pat.endswith("/")
+        pat_core = pat.rstrip("/")
+        if not pat_core:
+            continue
+        if dir_only:
+            # `results/` 命中 `results` 目录本身以及 `results/...` 下的所有路径
+            if "/" not in pat_core and not any(ch in pat_core for ch in "*?[]"):
+                if is_dir and pat_core in parts:
+                    return True
+                if pat_core in parts[:-1] or (is_dir and base == pat_core):
+                    return True
+            elif norm_low == pat_core or norm_low.startswith(pat_core + "/"):
+                return True
+            continue
+        has_glob = any(ch in pat_core for ch in "*?[]")
+        if has_glob:
+            if "/" in pat_core:
+                if fnmatch.fnmatch(norm_low, pat_core):
+                    return True
+                if pat_core.endswith("/**") and (
+                    norm_low == pat_core[:-3] or norm_low.startswith(pat_core[:-2])
+                ):
+                    return True
+            else:
+                if fnmatch.fnmatch(base, pat_core) or any(fnmatch.fnmatch(p, pat_core) for p in parts):
+                    return True
+        else:
+            # 普通相对前缀：`results/loom_v1` 同时排除自身与子文件；单段名 `results` 排除同名目录/文件段
+            if norm_low == pat_core or norm_low.startswith(pat_core + "/"):
+                return True
+            if "/" not in pat_core and pat_core in parts:
+                return True
+    return False
+
+
 def discover(
     workspace: str,
     *,
@@ -139,7 +234,7 @@ def discover(
     也不能让一次任务启动扫描几十万文件或读一个 200MB 的日志。
     """
     root = Path(workspace).resolve()
-    extra = {e.replace("\\", "/").strip("/").lower() for e in extra_excludes if e.strip()}
+    ignore_pats = (*load_ignore_patterns(workspace), *(e for e in extra_excludes if (e or "").strip()))
     out = Discovery()
 
     for dirpath, dirnames, filenames in os.walk(root):
@@ -153,14 +248,14 @@ def discover(
             if low in EXCLUDED_DIR_NAMES or low.startswith("."):
                 continue
             rel = f"{rel_dir}/{d}" if rel_dir else d
-            if rel.lower() in extra:
+            if ignore_pats and is_ignored_rel(rel, ignore_pats, is_dir=True):
                 continue
             kept.append(d)
         dirnames[:] = sorted(kept)
 
         for name in sorted(filenames):
             rel = f"{rel_dir}/{name}" if rel_dir else name
-            if rel.lower() in extra:
+            if ignore_pats and is_ignored_rel(rel, ignore_pats, is_dir=False):
                 continue
             # ---- ② 文件名级排除 -------------------------------------
             if name.lower() in EXCLUDED_FILE_NAMES:

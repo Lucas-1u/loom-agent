@@ -95,6 +95,16 @@ def measure(messages: list[Message]) -> ContextStats:
     )
 
 
+def measure_non_reasoning_chars(messages: list[Message]) -> int:
+    """不含思维链（reasoning）的字符数：用于上下文窗口估算，避免推理链虚报上下文。"""
+    chars = 0
+    for m in messages:
+        chars += len(m.content) + 40
+        for tc in m.tool_calls:
+            chars += len(tc.arguments_raw) + len(tc.name) + 20
+    return chars
+
+
 # --------------------------------------------------------------------------- #
 # 结果
 # --------------------------------------------------------------------------- #
@@ -220,6 +230,18 @@ def build_state_block(state: TaskState) -> str:
         if cur is not None:
             lines.append(f"\n当前正在处理：步骤 {cur.index + 1} {cur.title}")
 
+    if getattr(state, "todos", None):
+        lines.append("\n## 持久任务清单")
+        for t in state.todos:
+            mark = {"done": "✓", "in_progress": "▶", "pending": "○", "blocked": "⛔"}.get(t.status, "·")
+            extra = f" —— {t.note}" if t.note else ""
+            lines.append(f"- {mark} [{t.id}] {t.content}（{t.status}）{extra}")
+
+    if getattr(state, "progress_notes", None):
+        lines.append("\n## 关键进展笔记")
+        for n in state.progress_notes:
+            lines.append(f"- {n}")
+
     raw_changed = (state.audit or {}).get("changed") or []
     changed: list[str] = []
     for c in raw_changed:
@@ -286,13 +308,23 @@ class ContextCompactor:
         keep_recent_turns: int = 3,
         long_turn_chars: int = 20_000,
         min_gain_ratio: float = 0.15,
+        context_window: int = 0,
+        compact_ratio: float = 0.80,
         summarizer: Callable[[str], Awaitable[str | None]] | None = None,
     ) -> None:
         self.max_chars = max_chars
         self.keep_recent_turns = keep_recent_turns
         self.long_turn_chars = long_turn_chars
         self.min_gain_ratio = min_gain_ratio
+        self.context_window = max(0, int(context_window or 0))
+        self.compact_ratio = float(compact_ratio)
         self.summarizer = summarizer
+
+    @property
+    def trigger_tokens(self) -> int:
+        if self.context_window <= 0:
+            return 0
+        return max(1000, int(self.context_window * self.compact_ratio))
 
     # ---- 触发判断 --------------------------------------------------------
     def should_compact(
@@ -300,8 +332,42 @@ class ContextCompactor:
         messages: list[Message],
         *,
         history: list[Message] | None = None,
+        last_prompt_tokens: int = 0,
     ) -> tuple[bool, str, ContextStats]:
         stats = measure(messages)
+        # ★ 用户显式设定了上下文长度（tokens）：优先按 API 返回的真实 prompt_tokens 判定，
+        #   避免推理模型的长思维链（reasoning）把字符数撑爆导致远未满窗就提前压缩。
+        if self.context_window > 0:
+            trigger_tok = self.trigger_tokens
+            non_r_chars = measure_non_reasoning_chars(messages)
+            if last_prompt_tokens > 0:
+                if last_prompt_tokens >= trigger_tok:
+                    return (
+                        True,
+                        f"真实上下文达到阈值（{last_prompt_tokens:,} / {self.context_window:,} tokens，"
+                        f"触发线 {trigger_tok:,}）",
+                        stats,
+                    )
+                # 若上一轮调用后新塞进了超大正文（不含 reasoning），用保守 3.0 字符/token 兜底防爆窗
+                if non_r_chars > int(trigger_tok * 3.0):
+                    return (
+                        True,
+                        f"正文内容超过上下文窗口兜底阈值（{non_r_chars:,} 字符，"
+                        f"窗口 {self.context_window:,} tokens）",
+                        stats,
+                    )
+                return False, "", stats
+            # 端点未上报 usage 或首轮调用前：按不含 reasoning 的正文字符 ÷ 2.5 估算
+            est_tok = int(non_r_chars / 2.5)
+            if est_tok >= trigger_tok:
+                return (
+                    True,
+                    f"估算上下文达到阈值（约 {est_tok:,} / {self.context_window:,} tokens，"
+                    f"触发线 {trigger_tok:,}）",
+                    stats,
+                )
+            return False, "", stats
+
         if stats.chars > self.max_chars:
             return True, f"上下文超过阈值（{stats.chars} > {self.max_chars} 字符）", stats
         # 单轮超长：只检查可被压缩的早期历史轮次，避免把开头的 system/RAG 归入首轮误触发，

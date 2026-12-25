@@ -1,6 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SessionMode } from "../types/events";
-import type { LlmSettings } from "../services/api";
+import type { LlmSettings, SkillItem } from "../services/api";
+import {
+  applySlashSkill,
+  detectSlashQuery,
+  extractSelectedSkills,
+  filterSkills,
+  removeSelectedSkill,
+} from "../features/composer/slashSkills";
 
 /**
  * 权限模式选项（步骤 7）
@@ -54,6 +61,7 @@ export function TaskComposer({
   onTaskModelChange,
   llm = null,
   onOpenSettings,
+  skills = [],
 }: {
   onSubmit: (goal: string) => void;
   onStop: () => void;
@@ -74,8 +82,13 @@ export function TaskComposer({
   llm?: LlmSettings | null;
   /** 打开「模型配置」面板（还没填 key 时的快捷入口） */
   onOpenSettings?: () => void;
+  /** 当前工作区可用技能列表（用于 `/` 斜杠菜单） */
+  skills?: SkillItem[];
 }) {
   const [text, setText] = useState("");
+  const [cursorPos, setCursorPos] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
   const ref = useRef<HTMLTextAreaElement>(null);
 
   // 自适应高度：3 行起步，最多 8 行
@@ -88,6 +101,65 @@ export function TaskComposer({
     el.style.height = `${Math.min(el.scrollHeight, max)}px`;
   }, [text]);
 
+  const slashMatch = useMemo(
+    () => (disabled ? null : detectSlashQuery(text, cursorPos)),
+    [text, cursorPos, disabled],
+  );
+  const slashCandidates = useMemo(
+    () => (slashMatch ? filterSkills(skills, slashMatch.query) : []),
+    [skills, slashMatch],
+  );
+  const slashOpen = Boolean(slashMatch && !slashDismissed && skills.length > 0);
+  const selectedSkills = useMemo(() => extractSelectedSkills(text, skills), [text, skills]);
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [slashMatch?.start, slashMatch?.query]);
+
+  const pickSlashSkill = useCallback(
+    (skillName: string) => {
+      if (!slashMatch) return;
+      const { nextText, nextCursor } = applySlashSkill(
+        text,
+        slashMatch.start,
+        slashMatch.end,
+        skillName,
+      );
+      setText(nextText);
+      setCursorPos(nextCursor);
+      setSlashDismissed(false);
+      requestAnimationFrame(() => {
+        const el = ref.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+    },
+    [slashMatch, text],
+  );
+
+  const openSlashMenu = useCallback(() => {
+    if (disabled) return;
+    const el = ref.current;
+    const pos = el?.selectionStart ?? text.length;
+    const before = text.slice(0, pos);
+    const after = text.slice(pos);
+    const needLeadSpace = before.length > 0 && !/\s$/.test(before);
+    const inserted = `${needLeadSpace ? " " : ""}/`;
+    const nextText = before + inserted + after;
+    const nextCursor = before.length + inserted.length;
+    setText(nextText);
+    setCursorPos(nextCursor);
+    setSlashDismissed(false);
+    requestAnimationFrame(() => {
+      if (ref.current) {
+        ref.current.focus();
+        ref.current.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  }, [disabled, text]);
+
   const canSend = text.trim().length > 0 && !running && !disabled;
 
   const submit = useCallback(() => {
@@ -95,36 +167,160 @@ export function TaskComposer({
     if (!goal || running || disabled) return;
     onSubmit(goal);
     setText("");
+    setCursorPos(0);
+    setSlashDismissed(false);
   }, [text, running, disabled, onSubmit]);
 
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    // Ctrl/Cmd + Enter 发送；单独 Enter 换行（多行任务更常见）
+    // Ctrl/Cmd + Enter 发送（即便菜单展开也优先发送）
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
       submit();
+      return;
+    }
+
+    if (slashOpen) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+      if (slashCandidates.length > 0) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          setSlashIndex((i) => (i + 1) % slashCandidates.length);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          setSlashIndex((i) => (i - 1 + slashCandidates.length) % slashCandidates.length);
+          return;
+        }
+        if (e.key === "Enter" || e.key === "Tab") {
+          e.preventDefault();
+          const chosen = slashCandidates[Math.min(slashIndex, slashCandidates.length - 1)];
+          if (chosen) pickSlashSkill(chosen.name);
+          return;
+        }
+      }
     }
   }
 
   return (
     <div className="shrink-0 border-t border-ink-700 bg-ink-900 px-4 py-3">
-      <div className="mx-auto max-w-[980px]">
+      <div className="relative mx-auto max-w-[980px]">
+        {slashOpen && (
+          <div
+            role="listbox"
+            aria-label="选择技能"
+            className="absolute bottom-full left-0 right-0 z-30 mb-1.5 overflow-hidden rounded-lg border border-ink-600 bg-ink-900 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-ink-700/80 bg-ink-850 px-3 py-1.5 text-[10.5px] text-slate-400">
+              <span>
+                斜杠技能 · 选择后将作为首轮必用流程预载入
+                {slashMatch?.query ? `（筛选：${slashMatch.query}）` : ""}
+              </span>
+              <span className="text-slate-500">↑↓ 选择 · Enter/Tab 插入 · Esc 关闭</span>
+            </div>
+            {slashCandidates.length === 0 ? (
+              <div className="px-3 py-2.5 text-[12px] text-slate-500">
+                没有匹配 “{slashMatch?.query}” 的技能
+              </div>
+            ) : (
+              <div className="max-h-60 overflow-y-auto py-1">
+                {slashCandidates.map((s, idx) => {
+                  const active = idx === slashIndex;
+                  return (
+                    <button
+                      key={s.name}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      onMouseDown={(ev) => {
+                        ev.preventDefault();
+                        pickSlashSkill(s.name);
+                      }}
+                      onMouseEnter={() => setSlashIndex(idx)}
+                      className={[
+                        "flex w-full items-start justify-between gap-3 px-3 py-2 text-left transition-colors",
+                        active ? "bg-tone-cyan/15 text-slate-100" : "text-slate-300 hover:bg-ink-800",
+                      ].join(" ")}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-[12px] font-semibold text-tone-cyan">
+                            /{s.name}
+                          </span>
+                          {s.source && (
+                            <span className="rounded border border-ink-600 bg-ink-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                              {s.source}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 line-clamp-1 text-[11px] text-slate-400">
+                          {s.description}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
         <div
           className={[
             "rounded-lg border bg-ink-850 transition-colors",
             running ? "border-tone-amber/30" : "border-ink-600 focus-within:border-tone-cyan/40",
           ].join(" ")}
         >
+          {selectedSkills.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-ink-700/60 px-3 pt-2 pb-1.5">
+              <span className="text-[10.5px] text-slate-500">已选技能</span>
+              {selectedSkills.map((s) => (
+                <span
+                  key={s.name}
+                  className="inline-flex items-center gap-1 rounded border border-tone-cyan/40 bg-tone-cyan/15 px-2 py-0.5 font-mono text-[11px] text-tone-cyan"
+                  title={s.description}
+                >
+                  /{s.name}
+                  <button
+                    type="button"
+                    aria-label={`移除技能 ${s.name}`}
+                    onClick={() => {
+                      const next = removeSelectedSkill(text, s.name);
+                      setText(next);
+                      setCursorPos(next.length);
+                      requestAnimationFrame(() => ref.current?.focus());
+                    }}
+                    className="ml-0.5 text-tone-cyan/80 hover:text-slate-100"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
           <textarea
             ref={ref}
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              setText(e.target.value);
+              setCursorPos(e.target.selectionStart ?? e.target.value.length);
+              setSlashDismissed(false);
+            }}
+            onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? 0)}
+            onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? 0)}
+            onSelect={(e) => setCursorPos(e.currentTarget.selectionStart ?? 0)}
             onKeyDown={onKeyDown}
             disabled={disabled}
             rows={3}
             placeholder={
               running
                 ? "任务执行中…… 可以先想好下一条要问什么"
-                : "输入任务，例如「分析当前项目的结构」"
+                : "输入任务，或输入 / 选择技能（如 /solidworks-automation）"
             }
             className="selectable block w-full resize-none bg-transparent px-3.5 py-2.5 text-[13px] leading-[1.6] text-slate-100 outline-none placeholder:text-slate-600 disabled:cursor-not-allowed"
             style={{ minHeight: "66px" }}
@@ -207,6 +403,21 @@ export function TaskComposer({
                 联网搜索
                 {!webSearchReady && <span className="text-slate-600">（未配置）</span>}
               </button>
+
+              {skills.length > 0 && (
+                <button
+                  type="button"
+                  onClick={openSlashMenu}
+                  disabled={disabled}
+                  title={`点击或输入 / 选择技能（当前可用 ${skills.length} 个）`}
+                  className={[
+                    "rounded border border-ink-600 bg-ink-800 px-1.5 py-0.5 font-mono text-[10.5px] text-slate-400 transition-colors hover:border-tone-cyan/45 hover:text-tone-cyan",
+                    disabled ? "cursor-not-allowed opacity-60" : "",
+                  ].join(" ")}
+                >
+                  / 技能 ({skills.length})
+                </button>
+              )}
 
               <span>
                 <kbd className="rounded border border-ink-600 bg-ink-800 px-1 py-0.5 font-mono text-[10px]">

@@ -271,6 +271,8 @@ class ToolContext:
     # ★ 为什么走 ctx 而不是工具实例：注册表是全局共享的一份，而技能是**按工作区**扫描的
     #   （项目级 .loom/skills 随仓库变化）。把库挂在上下文上，注册表就不必为每个任务重建。
     skills: Any = None
+    # 长任务显式进度锚点（由 AgentCore._one_tool_call 注入；update_todo 读写 todos / progress_notes）
+    task_state: Any = None
     # M5：子任务要继承的安全约束（来自父任务 TaskState）
     allowed_paths: list[str] | None = None
     forbidden_paths: list[str] | None = None

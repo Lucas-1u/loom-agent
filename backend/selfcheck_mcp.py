@@ -409,11 +409,14 @@ async def amain() -> int:
         from backend.tools.registry import build_default_registry
         base = build_default_registry(include_mutating=False)
         # 2026-11-11：清单里多了 load_skill（技能机制，对比表 #24）。
+        # 2026-12-15：清单里多了 view_image（思考+多模态统一，只读查看工作区图片）。
         # ★ 这个断言的用途是"注入 MCP 不应该改变内置工具清单"，所以内置工具
         #   增删时**必须同步这里** —— 否则会变成"昨天还好好的，今天红了"。
         check(set(base.names) == {"list_files", "read_file", "capture_screen",
-                                  "ask_user", "load_skill"},
+                                  "view_image", "ask_user", "load_skill"},
               f"不注入 MCP 时工具清单不变（内置={sorted(base.names)}；vision_look 仅配置视觉模型时出现）")
+
+        await suite_p3_solidworks_gateway_and_images(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -429,6 +432,153 @@ async def amain() -> int:
                 print(f"  - {label}")
         return 1
     return 0
+
+
+async def suite_p3_solidworks_gateway_and_images(tmp: Path) -> None:
+    """[M-P3] 网关参数级守卫、MCP ImageContent → ImageRef 管线、重启清理缓存与内置 SolidWorks Skill。"""
+    print("\n[M-P3] SolidWorks 网关守卫 / MCP 图片入模 / 重启清缓存 / 内置技能")
+    from backend.config import SkillsConfig
+    from backend.skills import SkillLibrary
+    from backend.tools.registry import build_default_registry
+
+    p3_dir = tmp / "p3_gw"
+    gw_extra = {
+        "env": {
+            "MCP_COUNTER_FILE": str(p3_dir / "calls.txt"),
+            "MCP_TEST_DIR": str(p3_dir / "notes"),
+            "MCP_TEST_EXTRA": "1",
+        },
+        "gateway_guards": {
+            "sw_call_tool": {
+                "target_arg": "name",
+                "describe_tool": "sw_describe_tool",
+                "search_tool": "sw_search_tools",
+                "read_effects": ["read"],
+                "default_effect": "write",
+            }
+        },
+    }
+    cfg_path, counter, _ = _write_cfg(
+        p3_dir,
+        extra=gw_extra,
+        read_tools=["sw_search_tools", "sw_describe_tool", "sw_call_tool", "render_preview"],
+    )
+
+    # 1) 非法 gateway_guards 被拒绝
+    bad_gw = p3_dir / "bad_gw.json"
+    bad_gw.write_text(json.dumps({"servers": [{"id": "x", "command": sys.executable, "gateway_guards": {"sw_call_tool": {"target_arg": ""}}}]}), encoding="utf-8")
+    try:
+        load_servers(str(bad_gw))
+        check(False, "非法 gateway_guards 被拒绝")
+    except McpConfigError:
+        check(True, "非法 gateway_guards 被拒绝（target_arg 为空）")
+
+    servers = load_servers(cfg_path)
+    check("sw_call_tool" in servers[0].gateway_guards, "load_servers 正确解析 gateway_guards 配置")
+
+    cfg = McpConfig(enabled=True, config_path=cfg_path, servers=servers,
+                    call_timeout_s=10.0, startup_timeout_s=25.0)
+    mgr = McpManager(cfg)
+    await mgr.start()
+    try:
+        reg = build_default_registry(mcp=mgr)
+        call_tool = reg.get("mcp__demo__sw_call_tool")
+        preview_tool = reg.get("mcp__demo__render_preview")
+        check(call_tool is not None and preview_tool is not None, "★ 扩展测试工具 sw_call_tool / render_preview 注册成功")
+
+        # 2) read-only 模式：放行 read、拦截 write、未知工具 fail-closed
+        ws_dir = p3_dir / "ws"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        ro_ctx = ToolContext(workspace=str(ws_dir), session_mode="read-only")
+
+        r_read = await call_tool.run({"name": "solidworks_mass_properties"}, ro_ctx)
+        r_read2 = await call_tool.run({"name": "solidworks_mass_properties"}, ro_ctx)
+        r_write = await call_tool.run({"name": "solidworks_sketch_and_extrude"}, ro_ctx)
+        r_unk = await call_tool.run({"name": "unknown_destructive_tool"}, ro_ctx)
+        calls_log = _lines(counter)
+        check(
+            r_read.ok and r_read2.ok
+            and calls_log.count("sw_describe:solidworks_mass_properties") == 1,
+            "★ read-only 放行 effect=read 内部工具并缓存探测结果（仅探测 1 次）",
+        )
+        check(
+            not r_write.ok
+            and r_write.error["kind"] == "permission_denied"
+            and calls_log.count("sw_call:solidworks_sketch_and_extrude") == 0,
+            "★★ read-only 拦截 effect=write 内部工具且 Server 零执行",
+        )
+        check(
+            not r_unk.ok
+            and r_unk.error["kind"] == "permission_denied"
+            and calls_log.count("sw_call:unknown_destructive_tool") == 0,
+            "★ 未知内部工具按 fail-closed 拦截且零执行",
+        )
+
+        # 3) workspace-write 模式正常放行 write
+        rw_ctx = ToolContext(workspace=str(ws_dir), session_mode="workspace-write")
+        r_rw = await call_tool.run({"name": "solidworks_sketch_and_extrude", "arguments": {"d": 20}}, rw_ctx)
+        check(
+            r_rw.ok and _lines(counter).count("sw_call:solidworks_sketch_and_extrude") == 1,
+            "★ workspace-write 模式下正常放行写操作",
+        )
+
+        # 4) MCP ImageContent → 落盘 PNG + ToolResult.images → AgentCore ImageRef 注入
+        res_img = await preview_tool.run({}, ro_ctx)
+        saved_paths = (res_img.data or {}).get("saved_images") or []
+        check(
+            res_img.ok
+            and len(res_img.images) == 1
+            and len(saved_paths) == 1
+            and os.path.isfile(saved_paths[0])
+            and Path(saved_paths[0]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"),
+            f"★ MCP ImageContent 落盘为有效 PNG 并写入 ToolResult.images（{saved_paths}）",
+        )
+
+        ad = FakeAdapter([
+            ModelReply(tool_calls=[tc("img1", "mcp__demo__render_preview", {})]),
+            ModelReply(content="已看清渲染预览图。"),
+        ])
+        core = AgentCore(
+            ad, reg,
+            config=AgentConfig(
+                max_turns=6, min_evidence=0,
+                use_plan_phase=False, use_reflect_phase=False,
+                main_vision=True,
+            ),
+            bus=EventBus(),
+        )
+        st_img = await core.run("调用 MCP 预览并分析画面", workspace=str(ws_dir))
+        next_msgs = ad.calls[1] if len(ad.calls) > 1 else []
+        img_users = [m for m in next_msgs if m.role == "user" and m.images]
+        check(
+            st_img.status.value == "done"
+            and len(img_users) == 1
+            and img_users[0].images[0].path.endswith(".png")
+            and os.path.isfile(img_users[0].images[0].path),
+            "★ AgentCore(main_vision=True) 将 MCP 图片转为 ImageRef 注入下一轮上下文",
+        )
+
+        # 5) restart() 重置 worker 与 _effect_cache 并重新发现工具
+        w = mgr._workers["demo"]
+        w.state = "failed"
+        tools_after = await mgr.restart("demo")
+        check(
+            mgr.status()["servers"][0]["state"] == "ready"
+            and len(tools_after) >= 9
+            and not mgr._workers["demo"]._effect_cache,
+            "★ McpManager.restart() 从 failed 恢复并清空网关效应缓存",
+        )
+
+        # 6) 内置 solidworks-mcp 技能可被 SkillLibrary 加载
+        from backend.config import LOOM_DIR
+        lib = SkillLibrary.from_config(SkillsConfig.from_env(), workspace=str(LOOM_DIR))
+        sw_skill, sw_reason = lib.load("solidworks-mcp")
+        check(
+            sw_skill is not None and "sw_search_tools" in sw_skill.body and "sw_call_tool" in sw_skill.body,
+            f"★ 内置 solidworks-mcp Skill 可被 SkillLibrary 正常发现与载入（reason={sw_reason}）",
+        )
+    finally:
+        await mgr.close()
 
 
 def main() -> int:

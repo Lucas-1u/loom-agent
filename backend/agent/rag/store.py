@@ -43,7 +43,7 @@ from typing import Any
 
 from ...config import RagConfig          # 唯一一份配置定义（backend/config.py）
 from .chunk import Chunk, chunk_text
-from .discover import Discovery, decode_bytes
+from .discover import Discovery, decode_bytes, is_ignored_rel, normalize_rel_prefix
 
 _CJK_RUN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{1,63}")
@@ -380,10 +380,18 @@ class RagStore:
         ).fetchone()
         return int(row[0]) if row else 0
 
-    def vector_search(self, ws: str, qvec: list[float], model: str, *,
-                      limit: int = 20) -> list[tuple[int, float]]:
+    def vector_search(
+        self,
+        ws: str,
+        qvec: list[float],
+        model: str,
+        *,
+        limit: int = 20,
+        path_prefix: str = "",
+        exclude: tuple[str, ...] | list[str] = (),
+    ) -> list[tuple[int, float]]:
         """
-        暴力余弦：读出该工作区该模型的全部向量，点积排序。
+        暴力余弦：读出该工作区该模型的全部向量（可按 path_prefix / exclude 限域），点积排序。
 
         ★ 为什么不做 ANN：几百~几千条的规模下，纯 Python 点积 <50ms，
           引入 faiss/chroma 只是多一个依赖和一个需要同步的索引。
@@ -391,10 +399,20 @@ class RagStore:
         if not qvec:
             return []
         qn = _normalize(qvec)
-        rows = self._conn.execute(
-            "SELECT chunk_id, vec FROM rag_vectors WHERE workspace = ? AND model = ?",
-            (ws, model),
-        ).fetchall()
+        sql_pref, params_pref = _path_filter_sql(path_prefix, exclude, col="c.path")
+        if sql_pref or exclude:
+            rows = self._conn.execute(
+                "SELECT v.chunk_id, v.vec, c.path FROM rag_vectors v "
+                "JOIN rag_chunks c ON c.id = v.chunk_id "
+                f"WHERE v.workspace = ? AND v.model = ?{sql_pref}",
+                (ws, model, *params_pref),
+            ).fetchall()
+            rows = [(cid, blob) for cid, blob, p in rows if _path_allowed(p, path_prefix, exclude)]
+        else:
+            rows = self._conn.execute(
+                "SELECT chunk_id, vec FROM rag_vectors WHERE workspace = ? AND model = ?",
+                (ws, model),
+            ).fetchall()
         scored: list[tuple[int, float]] = []
         for cid, blob in rows:
             vec = _unpack(blob)
@@ -421,9 +439,17 @@ class RagStore:
             }
         return [(i, found[i]) for i in ids if i in found]
 
-    def search(self, workspace: str, query: str, *, limit: int = 20) -> list[Hit]:
+    def search(
+        self,
+        workspace: str,
+        query: str,
+        *,
+        limit: int = 20,
+        path_prefix: str = "",
+        exclude: tuple[str, ...] | list[str] = (),
+    ) -> list[Hit]:
         """
-        关键词检索（FTS5 MATCH + bm25）。
+        关键词检索（FTS5 MATCH + bm25，按 workspace + 可选 path_prefix/exclude 严格限域）。
 
         ★ 多词之间是 **OR**：中文长句会被切成十几个 bigram，用 AND 会把
           "只差一个词"的文档全排除（第一版宁可多召回，再靠条数/预算筛）。
@@ -435,27 +461,29 @@ class RagStore:
         if not toks:
             return []
         match = " OR ".join(f'"{t}"' for t in toks)
-        rows = self._conn.execute(
-            "SELECT f.rowid, bm25(rag_fts) AS s FROM rag_fts f "
-            "WHERE rag_fts MATCH ? ORDER BY s LIMIT ?",
-            (match, max(limit * 6, 30)),
-        ).fetchall()
+        sql_pref, params_pref = _path_filter_sql(path_prefix, exclude, col="c.path")
+        fetch_limit = max(limit * 6, 30) if not exclude else max(limit * 12, 80)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT c.id, c.path, c.ord, c.title, c.start_line, c.end_line, c.text, "
+                "bm25(rag_fts) AS s "
+                "FROM rag_fts f "
+                "JOIN rag_chunks c ON c.id = f.rowid "
+                f"WHERE rag_fts MATCH ? AND c.workspace = ?{sql_pref} "
+                "ORDER BY s LIMIT ?",
+                (match, ws, *params_pref, fetch_limit),
+            ).fetchall()
         if not rows:
             return []
-        order = {int(rid): float(score) for rid, score in rows}
-        ids = list(order)
-        placeholders = ",".join("?" for _ in ids)
         hits: list[Hit] = []
-        with self._lock:
-            cur = self._conn.execute(
-                "SELECT id, path, ord, title, start_line, end_line, text FROM rag_chunks "
-                f"WHERE workspace = ? AND id IN ({placeholders})", (ws, *ids),
-            )
-            for cid, path, ordinal, title, s, e, text in cur:
-                hits.append(Hit(path=path, title=title, start_line=int(s), end_line=int(e),
-                                text=text, score=-order[int(cid)], ord=int(ordinal)))
-        hits.sort(key=lambda h: h.score, reverse=True)
-        return hits[:limit]
+        for cid, path, ordinal, title, s, e, text, score in rows:
+            if not _path_allowed(path, path_prefix, exclude):
+                continue
+            hits.append(Hit(path=path, title=title, start_line=int(s), end_line=int(e),
+                            text=text, score=-float(score), ord=int(ordinal)))
+            if len(hits) >= limit:
+                break
+        return hits
 
 
 # --------------------------------------------------------------------------- #
@@ -484,6 +512,33 @@ def _unpack(blob: bytes) -> list[float]:
     if n <= 0:
         return []
     return list(struct.unpack(f"<{n}f", blob))
+
+
+def _path_filter_sql(
+    path_prefix: str = "",
+    exclude: tuple[str, ...] | list[str] = (),
+    *,
+    col: str = "path",
+) -> tuple[str, list[str]]:
+    """构造 workspace 内 path_prefix 的 SQL 条件（精确 exclude 在 Python 侧用 is_ignored_rel 做）。"""
+    prefix = normalize_rel_prefix(path_prefix)
+    if not prefix:
+        return "", []
+    # Escape LIKE wildcards so literal underscores/percents in folder names match cleanly.
+    esc = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f" AND (LOWER({col}) = LOWER(?) OR LOWER({col}) LIKE LOWER(?) ESCAPE '\\')", [prefix, f"{esc}/%"]
+
+
+def _path_allowed(path: str, path_prefix: str, exclude: tuple[str, ...] | list[str]) -> bool:
+    norm = normalize_rel_prefix(path)
+    pref = normalize_rel_prefix(path_prefix)
+    if pref:
+        nl, pl = norm.lower(), pref.lower()
+        if not (nl == pl or nl.startswith(pl + "/")):
+            return False
+    if exclude and is_ignored_rel(norm, exclude, is_dir=False):
+        return False
+    return True
 
 
 def _dot(a: list[float], b: list[float]) -> float:

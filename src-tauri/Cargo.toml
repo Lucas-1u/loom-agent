@@ -21,3 +21,8 @@ tauri = { version = "2", features = [] }
 # ★ 为什么需要它：WebView 里拿不到真实路径（浏览器的安全模型只给 File 对象），
 #   `window.prompt` 也不是"选目录"。桌面版要走 Rust 这边的系统对话框。
 tauri-plugin-dialog = "2"
+
+[features]
+# ★ Tauri release 打包/原生 exe 必须启用 custom-protocol，
+#   否则 tauri-build 会按 dev 模式把首页指向 http://localhost:5173 而不是内嵌 frontend/dist
+custom-protocol = ["tauri/custom-protocol"]

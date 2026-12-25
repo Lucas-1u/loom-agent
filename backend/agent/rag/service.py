@@ -181,13 +181,23 @@ class KnowledgeBase:
         stats.vectors = store.vector_count(ws, embedder.model)
 
     # ---- 检索 --------------------------------------------------------------
-    def retrieve(self, workspace: str, query: str, *, k: int | None = None,
-                 mode: str = "") -> RetrieveOutcome:
+    def retrieve(
+        self,
+        workspace: str,
+        query: str,
+        *,
+        k: int | None = None,
+        mode: str = "",
+        path_prefix: str = "",
+        exclude: tuple[str, ...] | list[str] = (),
+    ) -> RetrieveOutcome:
         """
         检索 + 相邻合并 + 预算截断。
 
         mode: keyword（只 BM25）/ semantic（只向量）/ hybrid（两路 RRF 融合）
               空 = 用配置默认值；向量不可用时**自动降级为 keyword 并标注**。
+        path_prefix: 可选，只检索该工作区相对前缀下的文件（如 "generation/102"）。
+        exclude: 可选，额外排除的相对前缀或通配模式（如 ["results/", "work/"]）。
         """
         started = time.time()
         query = (query or "").strip()
@@ -226,14 +236,19 @@ class KnowledgeBase:
             candidates = max(self.config.hybrid_candidates, (k or self.config.top_k) * 3)
             raw: list[Hit] = []
             if mode in ("keyword", "hybrid"):
-                for h in store.search(workspace, query, limit=candidates):
+                for h in store.search(
+                    workspace, query, limit=candidates,
+                    path_prefix=path_prefix, exclude=exclude,
+                ):
                     h.matched_by = "bm25"
                     raw.append(h)
             if want_vec and embedder is not None:
                 try:
                     qvec = embedder.encode([query], is_query=True)[0]
-                    pairs = store.vector_search(workspace_key(workspace), qvec,
-                                                embedder.model, limit=candidates)
+                    pairs = store.vector_search(
+                        workspace_key(workspace), qvec, embedder.model,
+                        limit=candidates, path_prefix=path_prefix, exclude=exclude,
+                    )
                     vec_hits: list[Hit] = []
                     score = {cid: sc for cid, sc in pairs}
                     for cid, hit in store.chunks_by_ids(workspace_key(workspace),
@@ -250,7 +265,10 @@ class KnowledgeBase:
                     outcome.degraded = f"embed_error:{exc}"
                     outcome.retrieval = "keyword"
                     if not raw:      # semantic-only 且向量失败 → 退回关键词
-                        for h in store.search(workspace, query, limit=candidates):
+                        for h in store.search(
+                            workspace, query, limit=candidates,
+                            path_prefix=path_prefix, exclude=exclude,
+                        ):
                             h.matched_by = "bm25"
                             raw.append(h)
         except Exception as exc:  # noqa: BLE001 —— 检索失败绝不影响任务

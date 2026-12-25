@@ -1426,13 +1426,53 @@ def test_unified_vision_settings_and_scheduler(db: TmpDB) -> None:
             "★ PUT /api/settings/llm 支持显式开关 main_vision",
         )
 
+        # 用户在设置页自定义上下文长度（tokens），切换供应商也不被强行覆盖，且校验非法边界
+        r_cw = client.put("/api/settings/llm", json={"context_window": 256000})
+        r_cw_sw = client.put("/api/settings/llm", json={"provider": "deepseek", "api_key": "ds-k"})
+        r_cw_bad = client.put("/api/settings/llm", json={"context_window": 1000})
+        check(
+            r_cw.status_code == 200
+            and r_cw.json()["context_window"] == 256000
+            and r_cw_sw.status_code == 200
+            and r_cw_sw.json()["context_window"] == 256000
+            and sched._current_context_window() == 256000
+            and r_cw_bad.status_code == 400
+            and r_cw_bad.json()["detail"]["field"] == "context_window",
+            "★ PUT /api/settings/llm 支持自定义 context_window、跨供应商保留并校验非法范围",
+        )
+
         # reset 回到启动默认值
         r_rst = client.post("/api/settings/llm/reset")
         check(
             r_rst.status_code == 200
             and r_rst.json()["provider"] == "magpie"
-            and r_rst.json()["main_vision"] is True,
-            "★ POST /api/settings/llm/reset 恢复启动时 main_vision 默认值",
+            and r_rst.json()["main_vision"] is True
+            and r_rst.json()["context_window"] == r_rst.json()["default"]["context_window"],
+            "★ POST /api/settings/llm/reset 恢复启动时 main_vision 与 context_window 默认值",
+        )
+
+    # 2b. context_window 跨重启持久化（绝不落盘 api_key，reset 后清除）
+    import json as _json
+    import tempfile as _tempfile
+    from pathlib import Path as _Path
+    with _tempfile.TemporaryDirectory() as _td:
+        _prefs = _Path(_td) / "llm_prefs.json"
+        _m1 = LlmSettingsManager(base, main_vision=True, context_window=128000, prefs_path=_prefs)
+        _m1.update(api_key="super-secret-key-must-not-persist", context_window=1_000_000)
+        _raw = _prefs.read_text(encoding="utf-8") if _prefs.exists() else ""
+        _m2 = LlmSettingsManager(base, main_vision=True, context_window=128000, prefs_path=_prefs)
+        _loaded_cw = _m2.current.context_window
+        _loaded_over = _m2.overridden
+        _m2.reset()
+        _m3 = LlmSettingsManager(base, main_vision=True, context_window=128000, prefs_path=_prefs)
+        check(
+            _prefs.exists() is False
+            and "super-secret-key" not in _raw
+            and _json.loads(_raw) == {"context_window": 1_000_000}
+            and _loaded_cw == 1_000_000
+            and _loaded_over is True
+            and _m3.current.context_window == 128000,
+            "★ context_window 跨重启持久化、不落盘 api_key 且 reset 后清除偏好文件",
         )
 
     # 3. 显式独立 LOOM_VISION_MODEL 覆盖优先于主模型，且调度器保留 vision_look
@@ -1458,6 +1498,191 @@ def test_unified_vision_settings_and_scheduler(db: TmpDB) -> None:
     )
 
 
+def test_mcp_restart_and_live_health(db: TmpDB) -> None:
+    """[MCP-API] P3 §5.2 实时 /api/mcp、/api/mcp/{id}/restart 与调度器视图刷新。"""
+    print("\n[MCP-API] P3 §5.2 MCP 状态查询、故障重启接口与工具刷新")
+    from fastapi.testclient import TestClient
+    from backend.agent.core import AgentConfig
+    from backend.mcp.client import DiscoveredTool
+    from backend.mcp.config import McpServerConfig
+    from backend.agent.state import RiskLevel
+    from backend.server.hub import EventHub
+    from backend.server.store import TaskStore
+    from backend.tools.registry import build_default_registry
+
+    class _FakeMcpMgr:
+        def __init__(self) -> None:
+            self.state = "failed"
+            self.restarted: list[str] = []
+            self.config = type("Cfg", (), {
+                "enabled": True,
+                "servers": [McpServerConfig(server_id="solidworks", command="python", read_tools=("sw_search_tools",))],
+            })()
+            self._tools: list[DiscoveredTool] = []
+
+        def tools(self) -> list[DiscoveredTool]:
+            return list(self._tools) if self.state == "ready" else []
+
+        def risk_for(self, server_id: str, tool: str) -> RiskLevel:
+            return RiskLevel.READ if tool == "sw_search_tools" else RiskLevel.WRITE
+
+        def gateway_guard_for(self, server_id: str, tool: str) -> None:
+            return None
+
+        def status(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "servers": [{
+                    "id": "solidworks",
+                    "state": self.state,
+                    "tools": [t.name for t in self.tools()],
+                    "error": "" if self.state == "ready" else "模拟超时断连",
+                    "trust": "prompt",
+                    "command": "python",
+                    "args_count": 0,
+                }],
+                "tools": len(self.tools()),
+            }
+
+        async def restart(self, server_id: str) -> list[DiscoveredTool]:
+            self.restarted.append(server_id)
+            self.state = "ready"
+            self._tools = [
+                DiscoveredTool(
+                    server_id=server_id,
+                    name="sw_search_tools",
+                    description="search cad tools",
+                    input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
+                ),
+                DiscoveredTool(
+                    server_id=server_id,
+                    name="sw_call_tool",
+                    description="call cad tool",
+                    input_schema={"type": "object", "properties": {"name": {"type": "string"}}},
+                ),
+            ]
+            return list(self._tools)
+
+    store = TaskStore(db.path)
+    asyncio.run(store.init())
+    hub = EventHub()
+    reg = build_default_registry()
+    mgr_fake = _FakeMcpMgr()
+    sched = TaskScheduler(
+        store=store, hub=hub, adapter=FakeAdapter([]),
+        registry=reg, config=AgentConfig(),
+        readonly_registry=reg.readonly_view(),
+        no_desktop_registry=reg.filter(names=[n for n in reg.names if "desktop" not in n]),
+    )
+
+    # 1) 未装配 mcp_manager 时 restart 返回 503
+    app_no_mcp = create_app(store=store, hub=hub, scheduler=sched)
+    with TestClient(app_no_mcp) as c0:
+        r_503 = c0.post("/api/mcp/solidworks/restart")
+        r_mcp0 = c0.get("/api/mcp")
+        check(
+            r_503.status_code == 503 and r_mcp0.status_code == 200 and r_mcp0.json()["enabled"] is False,
+            "★ 未装配 MCP 时 /api/mcp/restart 返回 503，GET /api/mcp 返回 disabled",
+        )
+
+    # 2) 装配 mcp_manager 后：未知 server 404，已知 server 重启成功并刷新注册表
+    app = create_app(store=store, hub=hub, scheduler=sched, mcp=mgr_fake.status(), mcp_manager=mgr_fake)
+    with TestClient(app) as client:
+        r_before = client.get("/api/mcp")
+        check(
+            r_before.status_code == 200 and r_before.json()["servers"][0]["state"] == "failed",
+            "★ GET /api/mcp 返回实时 failed 状态",
+        )
+
+        r_404 = client.post("/api/mcp/nonexistent/restart")
+        check(r_404.status_code == 404, "★ 未知 server_id 重启返回 404")
+
+        r_ok = client.post("/api/mcp/solidworks/restart")
+        body = r_ok.json()
+        r_h = client.get("/api/health").json()
+        check(
+            r_ok.status_code == 200
+            and body["ok"] is True
+            and body["server"]["state"] == "ready"
+            and len(body["registered"]) == 2
+            and r_h["mcp"]["servers"][0]["state"] == "ready"
+            and "mcp__solidworks__sw_search_tools" in sched._readonly_registry.names
+            and "mcp__solidworks__sw_call_tool" in sched._no_desktop_registry.names
+            and "mcp__solidworks__sw_call_tool" not in sched._readonly_registry.names,
+            "★ POST /api/mcp/solidworks/restart 恢复就绪、更新 /api/health 并同步只读/非桌面视图",
+        )
+
+
+def test_skills_http_endpoint(db: TmpDB) -> None:
+    print("\n[I] GET /api/skills（工作区扫描 / 共享目录 / 禁用状态）")
+    import shutil
+    import tempfile
+    from fastapi.testclient import TestClient
+    from backend.config import SkillsConfig
+
+    store = TaskStore(db.path)
+    asyncio.run(store.init())
+    hub = EventHub()
+    sched = TaskScheduler(
+        store=store,
+        hub=hub,
+        adapter=FakeAdapter([]),
+        registry=build_default_registry(),
+        config=AgentConfig(),
+    )
+
+    ws = tempfile.mkdtemp(prefix="loom_srv_skill_ws_")
+    shared = tempfile.mkdtemp(prefix="loom_srv_skill_sh_")
+    try:
+        proj_sw = Path(ws) / ".loom" / "skills" / "proj-cad"
+        proj_sw.mkdir(parents=True, exist_ok=True)
+        (proj_sw / "SKILL.md").write_text(
+            "---\nname: proj-cad\ndescription: 项目 CAD 规则\n---\n正文\n",
+            encoding="utf-8",
+        )
+        sh_sw = Path(shared) / "solidworks-automation"
+        sh_sw.mkdir(parents=True, exist_ok=True)
+        (sh_sw / "SKILL.md").write_text(
+            "---\nname: solidworks-automation\ndescription: SolidWorks 自动化\n---\n正文\n",
+            encoding="utf-8",
+        )
+
+        cfg_on = SkillsConfig(
+            enabled=True, project_dir=".loom/skills", user_dir="", shared_dirs=[shared],
+            dirs=[], builtin_dir="",
+        )
+        app_on = create_app(store=store, hub=hub, scheduler=sched, skills_cfg=cfg_on)
+        with TestClient(app_on) as client:
+            r = client.get("/api/skills", params={"workspace": ws})
+            body = r.json()
+            names = [s["name"] for s in body.get("skills", [])]
+            check(
+                r.status_code == 200
+                and body.get("enabled") is True
+                and names == ["proj-cad", "solidworks-automation"]
+                and any(s["name"] == "solidworks-automation" and s["source"] == "共享级"
+                        for s in body["skills"]),
+                f"★ GET /api/skills 返回项目级与共享级技能（{names}）",
+            )
+
+        cfg_off = SkillsConfig(
+            enabled=False, project_dir=".loom/skills", user_dir="", shared_dirs=[shared],
+            dirs=[], builtin_dir="",
+        )
+        app_off = create_app(store=store, hub=hub, scheduler=sched, skills_cfg=cfg_off)
+        with TestClient(app_off) as client:
+            r_off = client.get("/api/skills", params={"workspace": ws})
+            check(
+                r_off.status_code == 200
+                and r_off.json().get("enabled") is False
+                and r_off.json().get("skills") == [],
+                "★ skills disabled 时 GET /api/skills 返回 enabled=false 与空列表",
+            )
+    finally:
+        shutil.rmtree(ws, ignore_errors=True)
+        shutil.rmtree(shared, ignore_errors=True)
+
+
 def main() -> int:
     global VERBOSE
     VERBOSE = "-v" in sys.argv or "--verbose" in sys.argv
@@ -1478,6 +1703,8 @@ def main() -> int:
         test_events_http(db)
         test_http_security_boundary(db)
         test_unified_vision_settings_and_scheduler(db)
+        test_mcp_restart_and_live_health(db)
+        test_skills_http_endpoint(db)
     finally:
         db.cleanup()
 

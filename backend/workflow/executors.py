@@ -151,7 +151,7 @@ class ToolExecutor:
     resumable = True
     cancellable = True
     side_effect = False
-    ALLOWED = {"read_file", "list_files", "search_docs"}
+    ALLOWED = {"read_file", "list_files", "glob_files", "grep_search", "search_docs"}
 
     def __init__(self, runner: Callable[[str, dict[str, Any], str], Any] | None,
                  workspace: str = "") -> None:

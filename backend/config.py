@@ -202,6 +202,12 @@ class ModelConfig:
         return bool(self.api_key)
 
 
+# 上下文窗口默认与边界（tokens，由用户在前端「模型配置」面板自行设定）
+DEFAULT_CONTEXT_WINDOW: int = 128_000
+MIN_CONTEXT_WINDOW: int = 8_000
+MAX_CONTEXT_WINDOW: int = 2_000_000
+
+
 @dataclass
 class RuntimeModelConfig:
     """
@@ -226,6 +232,8 @@ class RuntimeModelConfig:
     preset_models: list[str] = field(default_factory=list)
     # 主模型是否直接接收多模态图片（思考 + 视觉统一）
     main_vision: bool = False
+    # 用户设定的模型上下文长度（tokens，达到约 80% 时自动触发上下文压缩）
+    context_window: int = DEFAULT_CONTEXT_WINDOW
 
     @property
     def configured(self) -> bool:
@@ -239,6 +247,7 @@ class RuntimeModelConfig:
             "api_key_set": bool(self.api_key),
             "preset_models": list(self.preset_models),
             "main_vision": bool(self.main_vision),
+            "context_window": int(self.context_window),
         }
 
 
@@ -266,6 +275,8 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
         "models": [
             "auto/deepseek-v4.1-flash",
             "auto/hy4flash-free",
+            "maas/qwen4-max",
+            "maas/deepseek-v4.1-flash-1214",
             "codex/gpt-6-luna",
             "codex/gpt-5.6-luna",
             # 两个 WorkBuddy 是两个独立供应商、同名的两路 DeepSeek：
@@ -360,11 +371,14 @@ class BudgetConfig:
     desktop_max_turns: int = 0
     desktop_max_tool_calls: int = 0
 
-    # ---- 秒数预算有界续期（大任务长思考兜底）--------------------------
-    # ★ 轮次预算耗尽已有续期；秒数预算此前**完全没有续期**——一过墙钟上限
-    #   直接砍，长思考的大任务（尤其桌面多轮往返）必被误杀。这里补一个
-    #   与轮次续期同构的有界续期：仍在推进且无循环/冲突/停滞就续一次。
-    budget_extend_seconds: float = 120.0
+    # ---- 预算有进展自动续期（长任务默认不设续期次数上限）----------------
+    # 仍在有效推进且无循环/冲突/连续出错时，自动同步扩展轮次 / 工具调用 / 秒数；
+    # max_extensions = -1 表示有进展就一直续，0 表示禁止，正整数 N 表示最多续 N 次。
+    budget_extend_enabled: bool = True
+    budget_extend_turns: int = 10
+    budget_extend_tool_calls: int = 20
+    budget_extend_seconds: float = 180.0
+    budget_max_extensions: int = -1
 
     # ---- 主模型视觉输入（对比表 #12）-------------------------------------
     # ★ 默认 **False**：本机实测 spark-x2.6 接受 image_url 的请求格式（200），
@@ -373,16 +387,17 @@ class BudgetConfig:
     # ★ 换成视觉模型（如 qwen-vl / gpt-4o）后，把 LOOM_MAIN_VISION 设成 1 即可启用，
     #   图片会直接进主对话，不必再经 vision_look 中转。
     main_vision: bool = False
-    # 上下文里最多保留几张图；更早的卸载成文本占位符（#12 的卸载策略）
-    image_keep_recent: int = 2
+    # 上下文里最多保留几张图；更早的卸载成文本占位符（1M 上下文下默认保留 24 张，避免多视图反复重载并保护 KV 前缀缓存）
+    image_keep_recent: int = 24
 
     # ---- 上下文压缩（第五批）-------------------------------------------
-    # ★ 阈值用**字符数**表达：没有可靠 tokenizer，不假装精确 token 数。
-    #   60k 字符 ≈ 40k token（按 1.5 字符/token 估算）。
-    #   对 1M 上下文的模型（如星火 spark-x2.6）可调大，如 200_000。
+    # ★ 模型上下文长度（tokens）：默认由前端「模型配置」面板设置（也可用 LOOM_CONTEXT_WINDOW
+    #   指定启动默认值）；> 0 时按真实 prompt_tokens 达到约 80% 触发压缩，避免推理链字符虚报。
+    context_window: int = DEFAULT_CONTEXT_WINDOW
+    # ★ 兜底字符阈值（仅当 context_window == 0 或单元测试显式指定时生效）。
     compact_max_chars: int = 60_000
     compact_keep_turns: int = 3
-    # 单轮字符数超过此值就提前压一次（长输出场景，防止下一次请求撞墙）
+    # 单轮字符数超过此值就提前压一次（仅在字符兜底模式生效）
     compact_long_turn_chars: int = 20_000
 
     # ---- 编排引擎（M1 / M4.3）-----------------------------------------
@@ -403,11 +418,12 @@ class BudgetConfig:
             fast_path=_env_int("LOOM_FAST_PATH", 1) != 0,
             reflect_mode=validate_reflect_mode(_env("LOOM_REFLECT_MODE", "auto")),
             reflect_every_n_turns=max(0, _env_int("LOOM_REFLECT_INTERVAL", 4)),
+            context_window=max(0, _env_int("LOOM_CONTEXT_WINDOW", DEFAULT_CONTEXT_WINDOW)),
             compact_max_chars=_env_int("LOOM_COMPACT_CHARS", 60_000),
             compact_keep_turns=_env_int("LOOM_COMPACT_KEEP_TURNS", 3),
             compact_long_turn_chars=_env_int("LOOM_COMPACT_LONG_TURN", 20_000),
             main_vision=_env_int("LOOM_MAIN_VISION", 0) != 0,
-            image_keep_recent=_env_int("LOOM_IMAGE_KEEP", 2),
+            image_keep_recent=_env_int("LOOM_IMAGE_KEEP", 24),
             max_turns=_env_int("LOOM_MAX_TURNS", 20),
             max_seconds=_env_float("LOOM_MAX_SECONDS", 300.0),
             max_tool_calls=_env_int("LOOM_MAX_TOOL_CALLS", 40),
@@ -418,7 +434,11 @@ class BudgetConfig:
             desktop_max_seconds=_env_float("LOOM_DESKTOP_MAX_SECONDS", 0.0),
             desktop_max_turns=_env_int("LOOM_DESKTOP_MAX_TURNS", 0),
             desktop_max_tool_calls=_env_int("LOOM_DESKTOP_MAX_TOOL_CALLS", 0),
-            budget_extend_seconds=_env_float("LOOM_BUDGET_EXTEND_SECONDS", 120.0),
+            budget_extend_enabled=_env_int("LOOM_BUDGET_EXTEND", 1) != 0,
+            budget_extend_turns=max(0, _env_int("LOOM_BUDGET_EXTEND_TURNS", 10)),
+            budget_extend_tool_calls=max(0, _env_int("LOOM_BUDGET_EXTEND_TOOL_CALLS", 20)),
+            budget_extend_seconds=_env_float("LOOM_BUDGET_EXTEND_SECONDS", 180.0),
+            budget_max_extensions=_env_int("LOOM_BUDGET_MAX_EXTENSIONS", -1),
         )
 
 
@@ -463,6 +483,9 @@ IGNORED_DIR_NAMES: set[str] = {
     "target",
     ".idea",
     ".vscode",
+    ".loom_backup",
+    ".loom_checkpoints",
+    ".loom_spill",
 }
 
 # 单文件读取上限（字符）。超过则截断 —— 防止一个巨大文件吃掉全部上下文预算
@@ -566,7 +589,7 @@ class RagConfig:
 
     enabled: bool = True
     db_path: str = field(default_factory=default_index_path)
-    auto_prefetch: bool = True
+    auto_prefetch: bool = False
     top_k: int = 4
     max_chars_per_hit: int = 700
     max_context_chars: int = 2_600
@@ -600,7 +623,7 @@ class RagConfig:
         return cls(
             enabled=_env("LOOM_RAG", "1").lower() not in ("0", "false", "off", "no"),
             db_path=_env("LOOM_RAG_DB", default_index_path()),
-            auto_prefetch=_env("LOOM_RAG_AUTO", "1").lower() not in ("0", "false", "off", "no"),
+            auto_prefetch=_env("LOOM_RAG_AUTO", "0").lower() not in ("0", "false", "off", "no"),
             top_k=max(1, _env_int("LOOM_RAG_TOP_K", 4)),
             max_chars_per_hit=max(120, _env_int("LOOM_RAG_HIT_CHARS", 700)),
             max_context_chars=max(300, _env_int("LOOM_RAG_CONTEXT_CHARS", 2_600)),
@@ -756,6 +779,11 @@ def default_user_skills_dir() -> str:
     return str(Path.home() / ".loom" / "skills")
 
 
+def default_shared_skills_dirs() -> list[str]:
+    """跨工具共享技能目录（例如 `~/.agents/skills`）。"""
+    return [str(Path.home() / ".agents" / "skills")]
+
+
 def default_builtin_skills_dir() -> str:
     """内置技能目录：**仓库根**下的 `skills/`（Loom 自带的示例与开发套路）。
 
@@ -822,6 +850,7 @@ class SkillsConfig:
     enabled: bool = True
     project_dir: str = SKILLS_PROJECT_DIR
     user_dir: str = field(default_factory=default_user_skills_dir)
+    shared_dirs: list[str] = field(default_factory=list)
     dirs: list[str] = field(default_factory=list)
     builtin_dir: str = field(default_factory=default_builtin_skills_dir)
     max_body_chars: int = 24_000
@@ -836,10 +865,18 @@ class SkillsConfig:
     def from_env(cls) -> "SkillsConfig":
         raw_dirs = _env("LOOM_SKILLS_DIRS", "")
         dirs = [p for p in (seg.strip() for seg in raw_dirs.split(os.pathsep)) if p]
+        raw_shared = _env("LOOM_SKILLS_SHARED_DIRS", "")
+        if not raw_shared:
+            shared_dirs = default_shared_skills_dirs()
+        elif raw_shared.lower() in ("0", "false", "off", "none"):
+            shared_dirs = []
+        else:
+            shared_dirs = [p for p in (seg.strip() for seg in raw_shared.split(os.pathsep)) if p]
         return cls(
             enabled=_env("LOOM_SKILLS", "1").lower() not in ("0", "false", "off", "no"),
             project_dir=_env("LOOM_SKILLS_PROJECT_DIR", SKILLS_PROJECT_DIR) or SKILLS_PROJECT_DIR,
             user_dir=_env("LOOM_SKILLS_USER_DIR", "") or default_user_skills_dir(),
+            shared_dirs=shared_dirs,
             dirs=dirs,
             builtin_dir=_env("LOOM_SKILLS_BUILTIN_DIR", "") or default_builtin_skills_dir(),
             max_body_chars=max(2000, _env_int("LOOM_SKILLS_MAX_BODY", 24_000)),

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Literal, Sequence
 
@@ -25,6 +26,77 @@ Role = Literal["system", "user", "assistant", "tool"]
 # --------------------------------------------------------------------------- #
 # 消息
 # --------------------------------------------------------------------------- #
+# 多模态 API 通用支持的安全图片格式（拒绝直接发送未压缩 BMP 等导致 HTTP 400 的格式）
+_LLM_SAFE_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
+_MAX_LLM_IMAGE_BYTES = 4 * 1024 * 1024  # 单图直通上限 4 MB（保真优先，绝大部分 4K/工程图原样直通）
+
+
+def _normalize_image_for_llm(
+    raw: bytes,
+    mime: str,
+    *,
+    max_send_bytes: int = _MAX_LLM_IMAGE_BYTES,
+) -> tuple[bytes, str]:
+    """
+    发送给多模态模型前自动规范化图片格式与体积（保真优先三档策略）：
+      1. 常见安全格式（PNG/JPEG/WEBP/GIF）且体积 <= max_send_bytes：原样放行（零开销）；
+      2. 非通用格式（如 SolidWorks 导出的 4.8 MB 未压缩 image/bmp）：优先原分辨率无损转 PNG；
+      3. 若仍超 max_send_bytes：先尝试**不缩放**的高质量 JPEG（quality=92）保原始分辨率；
+         仅在不缩放仍超限时，才以 LANCZOS 将长边限至 3072 px 再转 JPEG（88 → 75）；
+      4. 无法解码的非安全格式返回空字节，由上层降级为文本占位符，避免整条请求被 400 拒掉。
+    """
+    norm_mime = (mime or "image/png").strip().lower()
+    if norm_mime in _LLM_SAFE_IMAGE_MIMES and len(raw) <= max_send_bytes:
+        return raw, norm_mime
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as im:
+            # 非安全格式（如 BMP）先试无损 PNG，保留工程图细线与标注字迹
+            if norm_mime not in _LLM_SAFE_IMAGE_MIMES:
+                buf = io.BytesIO()
+                im.save(buf, format="PNG", optimize=True)
+                png_bytes = buf.getvalue()
+                if len(png_bytes) <= max_send_bytes:
+                    return png_bytes, "image/png"
+
+            # 仍超限（或原图即 > max_send_bytes）：先展平为 RGB，优先尝试不缩放高质量 JPEG
+            work = im
+            if work.mode in ("RGBA", "LA") or (work.mode == "P" and "transparency" in work.info):
+                rgba = work.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                work = bg
+            elif work.mode != "RGB":
+                work = work.convert("RGB")
+
+            buf = io.BytesIO()
+            work.save(buf, format="JPEG", quality=92, optimize=True)
+            jpg_full = buf.getvalue()
+            if len(jpg_full) <= max_send_bytes:
+                return jpg_full, "image/jpeg"
+
+            # 仅在不缩放仍超限时才缩长边至 3072 px（LANCZOS 保字迹锐度）
+            if max(work.size) > 3072:
+                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", None)
+                if resample is not None:
+                    work.thumbnail((3072, 3072), resample)
+                else:
+                    work.thumbnail((3072, 3072))
+
+            for quality in (88, 75):
+                buf = io.BytesIO()
+                work.save(buf, format="JPEG", quality=quality, optimize=True)
+                jpg_bytes = buf.getvalue()
+                if len(jpg_bytes) <= max_send_bytes or quality == 75:
+                    return jpg_bytes, "image/jpeg"
+    except Exception:  # noqa: BLE001 —— Pillow 不可用或损坏图时的安全降级
+        if norm_mime not in _LLM_SAFE_IMAGE_MIMES:
+            return b"", ""
+        return raw, norm_mime
+    return raw, norm_mime
+
+
 @dataclass
 class ImageRef:
     """
@@ -48,19 +120,25 @@ class ImageRef:
     def to_part(self, *, max_bytes: int = 0) -> dict[str, Any] | None:
         """
         读文件 → `{"type":"image_url", ...}`。
+        自动将 BMP 等非通用格式及超大原图转码压缩后再编码 Base64；
         读不到 / 超过 max_bytes 返回 None，由调用方降级成文本占位符。
         """
         try:
-            if max_bytes and self.bytes and self.bytes > max_bytes:
-                return None
             with open(self.path, "rb") as f:
                 raw = f.read()
         except OSError:
             return None
-        b64 = base64.b64encode(raw).decode("ascii")
+        send_raw, send_mime = _normalize_image_for_llm(
+            raw, self.mime, max_send_bytes=max_bytes or _MAX_LLM_IMAGE_BYTES
+        )
+        if not send_raw or not send_mime:
+            return None
+        if max_bytes and len(send_raw) > max_bytes:
+            return None
+        b64 = base64.b64encode(send_raw).decode("ascii")
         return {
             "type": "image_url",
-            "image_url": {"url": f"data:{self.mime};base64,{b64}"},
+            "image_url": {"url": f"data:{send_mime};base64,{b64}"},
         }
 
     def to_dict(self) -> dict[str, Any]:
