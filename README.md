@@ -21,15 +21,15 @@ Give Loom a goal and it plans, inspects your codebase, invokes tools, edits file
 |---|---|
 | **Dual Orchestrator** | **Graph** engine (compiled LangGraph, default) and **Legacy** loop share `AgentCore._pre_turn_check` with identical event/state contracts |
 | **Fast-Path & On-Demand Reflect** | `LOOM_FAST_PATH=1` resolves lightweight conversational queries in a **single model call** (skipping full tree scans, RAG, planning, and audit footers); `LOOM_REFLECT_MODE=auto` triggers reflection only on consecutive errors, tight remaining budget, or every *N* turns |
-| **Plan → Act → Reflect** | Structured step planning, tool execution, and adaptive re-planning on blockers |
-| **Intent & Evidence Gates** | Classifies intent (`chat`, `diagnostic`, `repair`, `implementation`, `test_authoring`) and enforces `audit_gate` verification checks before marking work `done` |
-| **4-D Budgets & Anti-Looping** | Bounds turns, wall-clock seconds, tool calls, and identical call repeats, with single-shot bounded extensions on active progress plus zero-progress circuit breakers |
+| **Persistent Checklist (`update_todo`)** | Default workflow converges on **`update_todo`** for live task checklists & verified progress notes anchored across compaction (legacy pre-execution `PLAN` phase is opt-in via `--plan` / `use_plan_phase=True`) |
+| **Intent, Finish & Evidence Gates** | Classifies intent (`chat`, `diagnostic`, `repair`, `implementation`, `test_authoring`), distinguishes scoped preservation clauses from global `read_only`, and enforces a **two-stage finish discipline** (resolve verifiable gaps first, honest fallback only on true blockers) plus `audit_gate` checks |
+| **Adaptive Budgets & Anti-Looping** | Bounds turns, wall-clock seconds, tool calls, and identical call repeats, with multi-axis adaptive renewal (`budget_policy.py`) on healthy progress plus zero-progress circuit breakers |
 
 ### Unified Thinking & Multimodal Vision + Runtime Model Settings
 
 | Feature | Description |
 |---|---|
-| **In-Memory Model Settings UI** | Switch providers (**Magpie local gateway**, Bailian/Qwen, DeepSeek, Xfyun MaaS, or any custom OpenAI-compatible endpoint), Base URL, API Key, model name, and **`main_vision`** live via `GET/PUT /api/settings/llm` — takes effect on the **next task** without storing keys on disk or echoing secrets |
+| **In-Memory Model Settings UI** | Switch providers (**Magpie local gateway**, Bailian/Qwen, DeepSeek, Xfyun MaaS, or any custom OpenAI-compatible endpoint), Base URL, API Key, model name, context window, and **`main_vision`** live via `GET/PUT /api/settings/llm` — takes effect on the **next task** without storing keys on disk; non-secret prefs (e.g. `context_window`) persist in `sandbox/llm_prefs.json`, and local gateways auto-discover models via `/v1/models` with clickable quick-pick chips |
 | **Unified Vision Pipeline (`main_vision`)** | When enabled, screenshots from `capture_screen` and local images from `view_image` flow directly into the main model context via path-based `ImageRef`; `desktop_locate` automatically reuses the active main model |
 | **Standalone VLM Override** | Still supports explicit `LOOM_VISION_MODEL` + `LOOM_VISION_API_KEY` (or `BAILIAN_API_KEY`) override when pairing a text-only reasoning model with a separate vision model; includes `dev/probe_vision_input.py` to test multimodal compatibility on any endpoint |
 | **Streaming Resilience** | Requests `stream_options.include_usage` by default with automatic memory-cached 400 fallback for unsupported endpoints, stream-open retries, and ordered candidate rotation (`LOOM_MODELS`) |
@@ -58,19 +58,20 @@ Additional safeguards:
 | Files & Images | `read_file`, `list_files`, `write_file`, `edit_file` (line & hash anchored), `delete_file` (auto-backup), `view_image` (read-only workspace image loader) |
 | Execution | `run_command` (Docker sandbox), `terminal` (host shell, gated by mode) |
 | Desktop & Vision | `capture_screen`, `desktop_locate` (scale-aware coordinate locator reusing unified or override VLM), `vision_look`, `desktop_click`, `desktop_type` (via MCP) |
-| Search & History | `search_docs` (SQLite FTS5 BM25 + optional local ONNX vector hybrid RRF), `web_search` (per-task toggle), `session_history` |
-| Collaboration & Skills | `ask_user`, `spawn_subtask`, `spawn_parallel`, `load_skill` (3-stage progressive disclosure) |
-| MCP | Official MCP SDK persistent client (tested with `agent-desktop`, SolidWorks MCP, etc.) |
+| Search & History | `glob_files` (recursive wildcard matcher), `grep_search` (scoped literal/regex line search with context), `search_docs` (on-demand SQLite FTS5 BM25 + optional local ONNX vector hybrid RRF, lazy indexing, `path_prefix` / `exclude`), `web_search` (per-task toggle), `session_history`; all local search tools share `.loomignore` |
+| Collaboration & Skills | `update_todo` (persistent checklist & notes), `ask_user`, `spawn_subtask`, `spawn_parallel`, `load_skill` (3-stage progressive disclosure, `/` autocomplete in composer) |
+| MCP | Official MCP SDK persistent client with per-tool **`gateway_guards`** (inspects inner `effect` so read-only calls stay allowed in `read-only` mode while write calls are blocked; tested with `agent-desktop`, SolidWorks MCP, etc.) |
 
 ### Context & Persistence
 
 - **KV Prompt Cache Friendly Layout**: strict stable-to-volatile ordering (`system → goal → knowledge → append-only history → dynamic (plan + progress) → phase_hint`) without sliding-window prefix mutations between turns
-- **Token & Context Hygiene**: disk spill storage, head/tail pruning for oversized tool outputs, hash-based file read reuse, and `ImageRef` lazy image loading/offloading (keeps most recent images, replaces older ones with disk path placeholders)
+- **Agentic Search First**: `LOOM_RAG_AUTO` defaults to **`0`** (no silent Turn-0 cross-directory injection). Models route deterministically (`read_file` → `glob_files` → `grep_search` → on-demand `search_docs`), respecting `path_prefix` / `exclude` and `.loomignore`
+- **Token & Context Hygiene**: disk spill storage, head/tail pruning for oversized tool outputs, hash-based file read reuse, and `ImageRef` lazy image loading/offloading (keeps the **24 most recent images** by default, replacing older ones with disk path placeholders)
 - **3-Tier Persistence & Branching**: separate SQLite storage for message history, `TaskState` snapshots, and event logs; incremental session projections; worker-thread file auditing; **session branching** from safe turn boundaries (with abandoned-path summaries and SVG branch tree visualization); checkpoint crash recovery
 
 ### UI & Desktop App
 
-- **Web UI**: Chat + Execution Flow views, live token counter, runtime Model Settings dialog, workspace-grouped sessions & branch tree, and $O(1)$ incremental SSE event merging
+- **Web UI**: Chat + Execution Flow views, live token counter, runtime Model Settings dialog (with model quick-pick chips), `/` slash-skill autocomplete, workspace-grouped sessions & branch tree, and $O(1)$ incremental SSE event merging
 - **Previews & Analytics**: sandboxed on-demand `html` / `svg` preview iframes, interactive parent-child task tree, and telemetry stats (success rate, tokens, LLM vs. tool wall clock, TTFT, multi-day trends)
 - **Desktop Shell**: Tauri 2 wrapper with native folder picker, backend reuse, and automatic local API token injection
 
@@ -134,6 +135,8 @@ Open `http://localhost:5173`, pick a workspace, and submit a task.
 ./.venv/Scripts/python.exe -u -m backend.selfcheck_p1
 ./.venv/Scripts/python.exe -u -m backend.selfcheck_p2
 ./.venv/Scripts/python.exe -u -m backend.selfcheck_rag
+./.venv/Scripts/python.exe -u -m backend.selfcheck_mcp
+./.venv/Scripts/python.exe -u -m backend.selfcheck_workflow
 ./.venv/Scripts/python.exe -u -m backend.selfcheck_cli
 ./.venv/Scripts/python.exe -u -m backend.selfcheck_spawn_parallel
 
@@ -141,8 +144,13 @@ Open `http://localhost:5173`, pick a workspace, and submit a task.
 cd frontend
 npm run test:session
 npm run test:events
+npm run test:slash
 npm run build
 npm run lint
+
+# Tauri 2 desktop release binary (embeds frontend/dist)
+cd ../src-tauri
+cargo build --release --features custom-protocol
 ```
 
 ---
@@ -169,10 +177,11 @@ backend/
     read_cache.py            Read index & same-hash read reuse
     rag_coordinator.py       Prefetch, plan-time retrieval & citation tracking
     compaction.py            Spill & checkpoint compaction
+    budget_policy.py         Adaptive multi-axis budget renewal & circuit breakers
     subtask.py               Subtask spawner with scope/mode/model/vision isolation
     checkpoint/              Snapshot storage & gap-checked resume validator
   tools/                     Leaf tool layer (zero dependencies on agent/ or server/)
-    readonly/                read_file, list_files, capture_screen, view_image, search_docs, web_search
+    readonly/                read_file, list_files, glob_files, grep_search, update_todo, capture_screen, view_image, search_docs, web_search
     mutating/                write_file, edit_file, delete_file, spawn_subtask, spawn_parallel
     computer/                desktop_locate (reuses main or override VLM), desktop_click_at
     registry.py              Tool registry, readonly_view() & without() filtering
