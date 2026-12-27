@@ -1,0 +1,108 @@
+.atelier-prose {
+  font-size: 0.9375rem;
+  line-height: 1.72;
+  color: var(--ink-primary);
+  word-break: break-word;
+}
+
+.atelier-prose > *:first-child {
+  margin-top: 0;
+}
+
+.atelier-prose > *:last-child {
+  margin-bottom: 0;
+}
+
+.atelier-prose p {
+  margin: 0.65rem 0;
+}
+
+.atelier-prose h1,
+.atelier-prose h2,
+.atelier-prose h3,
+.atelier-prose h4 {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ink-primary);
+  margin: 1.25rem 0 0.55rem;
+}
+
+.atelier-prose h1 {
+  font-size: 1.35rem;
+}
+.atelier-prose h2 {
+  font-size: 1.15rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.atelier-prose h3 {
+  font-size: 1rem;
+}
+
+.atelier-prose ul,
+.atelier-prose ol {
+  margin: 0.6rem 0;
+  padding-left: 1.35rem;
+}
+
+.atelier-prose ul {
+  list-style: disc;
+}
+.atelier-prose ol {
+  list-style: decimal;
+}
+.atelier-prose li {
+  margin: 0.25rem 0;
+}
+
+.atelier-prose blockquote {
+  margin: 0.85rem 0;
+  padding: 0.55rem 0.95rem;
+  border-left: 2px solid var(--accent);
+  background: var(--bg-subtle);
+  border-radius: 0 8px 8px 0;
+  color: var(--ink-secondary);
+}
+
+.atelier-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--border-accent);
+}
+
+.atelier-prose :not(pre) > code {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 0.84em;
+  padding: 0.12rem 0.4rem;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--accent);
+}
+
+.atelier-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.9rem 0;
+  font-size: 0.85rem;
+}
+
+.atelier-prose th,
+.atelier-prose td {
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--border-hairline);
+  text-align: left;
+}
+
+.atelier-prose th {
+  background: var(--bg-subtle);
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+.atelier-prose hr {
+  border: 0;
+  border-top: 1px solid var(--border-hairline);
+  margin: 1.1rem 0;
+}

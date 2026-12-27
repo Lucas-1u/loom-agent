@@ -1,0 +1,161 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  --bg-canvas: #0b0b0d;
+  --bg-rail: #111114;
+  --bg-surface: #17171b;
+  --bg-elevated: #1e1e24;
+  --bg-subtle: rgba(255, 255, 255, 0.032);
+  --bg-hover: rgba(255, 255, 255, 0.058);
+  --bg-active: rgba(229, 169, 94, 0.11);
+  --bg-glass: rgba(17, 17, 20, 0.82);
+
+  --ink-primary: #f2efe9;
+  --ink-secondary: #aba59b;
+  --ink-muted: #6e6961;
+  --ink-inverse: #0c0c0e;
+
+  --border-hairline: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-accent: rgba(229, 169, 94, 0.42);
+
+  --accent: #e5a95e;
+  --accent-soft: rgba(229, 169, 94, 0.13);
+  --accent-glow: rgba(229, 169, 94, 0.24);
+
+  --emerald: #5ac48b;
+  --emerald-soft: rgba(90, 196, 139, 0.13);
+  --teal: #58b8cc;
+  --teal-soft: rgba(88, 184, 204, 0.13);
+  --coral: #e26d6a;
+  --coral-soft: rgba(226, 109, 106, 0.13);
+  --violet: #a792e8;
+  --violet-soft: rgba(167, 146, 232, 0.13);
+
+  --shadow-composer: 0 18px 48px -12px rgba(0, 0, 0, 0.65), 0 0 0 1px var(--border-strong);
+  --shadow-modal: 0 28px 80px -16px rgba(0, 0, 0, 0.78);
+  --dot-grid: rgba(255, 255, 255, 0.04);
+  --top-sheen: radial-gradient(60% 180px at 50% 0%, rgba(229, 169, 94, 0.06), transparent 72%);
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --bg-canvas: #f6f3ec;
+  --bg-rail: #eeebe2;
+  --bg-surface: #ffffff;
+  --bg-elevated: #faf8f3;
+  --bg-subtle: rgba(24, 23, 21, 0.032);
+  --bg-hover: rgba(24, 23, 21, 0.055);
+  --bg-active: rgba(166, 94, 24, 0.1);
+  --bg-glass: rgba(246, 243, 236, 0.86);
+
+  --ink-primary: #1a1917;
+  --ink-secondary: #5c574f;
+  --ink-muted: #8a847a;
+  --ink-inverse: #faf8f3;
+
+  --border-hairline: rgba(24, 23, 21, 0.09);
+  --border-strong: rgba(24, 23, 21, 0.16);
+  --border-accent: rgba(166, 94, 24, 0.44);
+
+  --accent: #a65e18;
+  --accent-soft: rgba(166, 94, 24, 0.11);
+  --accent-glow: rgba(166, 94, 24, 0.18);
+
+  --emerald: #1f8a52;
+  --emerald-soft: rgba(31, 138, 82, 0.11);
+  --teal: #187a91;
+  --teal-soft: rgba(24, 122, 145, 0.11);
+  --coral: #c43f3c;
+  --coral-soft: rgba(196, 63, 60, 0.11);
+  --violet: #684dc2;
+  --violet-soft: rgba(104, 77, 194, 0.11);
+
+  --shadow-composer: 0 18px 42px -14px rgba(34, 28, 18, 0.14), 0 0 0 1px var(--border-strong);
+  --shadow-modal: 0 28px 72px -18px rgba(24, 20, 14, 0.24);
+  --dot-grid: rgba(24, 23, 21, 0.055);
+  --top-sheen: radial-gradient(60% 180px at 50% 0%, rgba(166, 94, 24, 0.05), transparent 72%);
+  color-scheme: light;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: "Inter", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--border-hairline);
+  }
+}
+
+.font-serif-display {
+  font-family: "Instrument Serif", "Songti SC", "Noto Serif SC", Georgia, serif;
+}
+
+.font-mono-tabular {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.atelier-grid-bg {
+  background-image: var(--top-sheen), radial-gradient(var(--dot-grid) 1px, transparent 1px);
+  background-size: 100% 100%, 24px 24px;
+}
+
+/* Custom ultra-thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-muted);
+}
+
+@keyframes loom-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.86);
+  }
+}
+
+@keyframes atelier-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-loom-pulse {
+  animation: loom-pulse 1.8s ease-in-out infinite;
+}
+
+.animate-fade-up {
+  animation: atelier-fade-up 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}

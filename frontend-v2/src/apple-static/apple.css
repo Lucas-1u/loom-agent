@@ -1,0 +1,171 @@
+@import "tailwindcss";
+
+/* Pure Apple DESIGN.md token layer — Single Action Blue accent, zero gradients, zero card shadows */
+:root,
+[data-apple-theme="light"] {
+  --bg-canvas: #ffffff;
+  --bg-rail: #f5f5f7;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f5f5f7;
+  --bg-pearl: #fafafc;
+  --bg-subtle: #f5f5f7;
+  --bg-hover: rgba(29, 29, 31, 0.045);
+  --bg-active: rgba(0, 102, 204, 0.09);
+  --bg-glass: rgba(245, 245, 247, 0.84);
+  --bg-composer: rgba(255, 255, 255, 0.88);
+
+  --ink-primary: #1d1d1f;
+  --ink-secondary: #333333;
+  --ink-muted: #7a7a7a;
+  --ink-inverse: #ffffff;
+
+  --border-hairline: #e0e0e0;
+  --border-strong: #d2d2d7;
+  --border-soft-ring: #f0f0f0;
+  --border-accent: #0071e3;
+
+  /* Single interactive color: Action Blue / Focus Blue */
+  --accent: #0066cc;
+  --accent-focus: #0071e3;
+  --accent-soft: rgba(0, 102, 204, 0.08);
+  --accent-tint: rgba(0, 102, 204, 0.14);
+
+  /* Shared component compatibility — strictly constrained to Apple single-blue & monochrome ink */
+  --emerald: #0066cc;
+  --emerald-soft: rgba(0, 102, 204, 0.08);
+  --teal: #0066cc;
+  --teal-soft: rgba(0, 102, 204, 0.08);
+  --violet: #333333;
+  --violet-soft: rgba(29, 29, 31, 0.06);
+  --coral: #1d1d1f;
+  --coral-soft: rgba(29, 29, 31, 0.08);
+
+  --shadow-modal: 0 20px 48px -12px rgba(0, 0, 0, 0.18);
+  color-scheme: light;
+}
+
+[data-apple-theme="dark"] {
+  --bg-canvas: #1d1d1f;
+  --bg-rail: #252527;
+  --bg-surface: #272729;
+  --bg-elevated: #2a2a2c;
+  --bg-pearl: #2a2a2c;
+  --bg-subtle: rgba(255, 255, 255, 0.05);
+  --bg-hover: rgba(255, 255, 255, 0.07);
+  --bg-active: rgba(41, 151, 255, 0.14);
+  --bg-glass: rgba(37, 37, 39, 0.84);
+  --bg-composer: rgba(39, 39, 41, 0.88);
+
+  --ink-primary: #ffffff;
+  --ink-secondary: #cccccc;
+  --ink-muted: #8e8e93;
+  --ink-inverse: #ffffff;
+
+  --border-hairline: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --border-soft-ring: rgba(255, 255, 255, 0.08);
+  --border-accent: #2997ff;
+
+  --accent: #2997ff;
+  --accent-focus: #2997ff;
+  --accent-soft: rgba(41, 151, 255, 0.14);
+  --accent-tint: rgba(41, 151, 255, 0.22);
+
+  --emerald: #2997ff;
+  --emerald-soft: rgba(41, 151, 255, 0.14);
+  --teal: #2997ff;
+  --teal-soft: rgba(41, 151, 255, 0.14);
+  --violet: #cccccc;
+  --violet-soft: rgba(255, 255, 255, 0.08);
+  --coral: #ffffff;
+  --coral-soft: rgba(255, 255, 255, 0.1);
+
+  --shadow-modal: 0 24px 60px -12px rgba(0, 0, 0, 0.56);
+  color-scheme: dark;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-family: "SF Pro Text", system-ui, -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    font-feature-settings: "ss03";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--border-hairline);
+  }
+}
+
+.apple-display {
+  font-family: "SF Pro Display", system-ui, -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", sans-serif;
+  font-feature-settings: "ss03";
+}
+
+.font-mono-tabular {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.apple-vibrancy {
+  background: var(--bg-glass);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+}
+
+.apple-composer-glass {
+  background: var(--bg-composer);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+}
+
+.apple-press {
+  transition: transform 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.apple-press:active {
+  transform: scale(0.95);
+}
+
+.apple-press:focus-visible {
+  outline: 2px solid var(--accent-focus);
+  outline-offset: 2px;
+}
+
+/* Enforce Apple 17px body cadence in Markdown prose (weights 400/600 only) */
+.atelier-prose {
+  font-size: 15.5px;
+  font-weight: 400;
+  line-height: 1.56;
+  letter-spacing: -0.015em;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+@keyframes apple-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.animate-apple-pulse {
+  animation: apple-pulse 1.6s ease-in-out infinite;
+}

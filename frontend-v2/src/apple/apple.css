@@ -1,0 +1,140 @@
+@import "tailwindcss";
+
+/* Glisse Liquid Glass (macOS Tahoe) + Apple DESIGN.md disciplined content tokens */
+:root,
+[data-theme="light"] {
+  --lg-fill: #0066cc;
+  --lg-on: #0066cc;
+  --lg-corner-shape: squircle;
+  --lg-sidebar-width: 268px;
+  --lg-sidebar-selection: rgba(0, 102, 204, 0.14);
+
+  --bg-canvas: transparent;
+  --bg-rail: rgba(255, 255, 255, 0.52);
+  --bg-surface: rgba(255, 255, 255, 0.78);
+  --bg-surface-solid: #ffffff;
+  --bg-elevated: rgba(255, 255, 255, 0.88);
+  --bg-subtle: rgba(29, 29, 31, 0.04);
+  --bg-hover: rgba(29, 29, 31, 0.055);
+  --bg-active: rgba(0, 102, 204, 0.1);
+
+  --ink-primary: #1d1d1f;
+  --ink-secondary: #3a3a3c;
+  --ink-muted: #6e6e73;
+  --ink-inverse: #ffffff;
+
+  --border-hairline: rgba(29, 29, 31, 0.09);
+  --border-strong: rgba(29, 29, 31, 0.15);
+  --border-accent: #0071e3;
+
+  --accent: #0066cc;
+  --accent-focus: #0071e3;
+  --accent-soft: rgba(0, 102, 204, 0.1);
+  --emerald: #0066cc;
+  --emerald-soft: rgba(0, 102, 204, 0.1);
+  --teal: #0066cc;
+  --teal-soft: rgba(0, 102, 204, 0.1);
+  --coral: #d70015;
+  --coral-soft: rgba(215, 0, 21, 0.1);
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --lg-fill: #2997ff;
+  --lg-on: #2997ff;
+  --lg-corner-shape: squircle;
+  --lg-sidebar-width: 268px;
+  --lg-sidebar-selection: rgba(41, 151, 255, 0.22);
+
+  --bg-canvas: transparent;
+  --bg-rail: rgba(28, 30, 36, 0.56);
+  --bg-surface: rgba(34, 36, 42, 0.76);
+  --bg-surface-solid: #24262c;
+  --bg-elevated: rgba(44, 46, 54, 0.86);
+  --bg-subtle: rgba(255, 255, 255, 0.055);
+  --bg-hover: rgba(255, 255, 255, 0.08);
+  --bg-active: rgba(41, 151, 255, 0.18);
+
+  --ink-primary: #f5f5f7;
+  --ink-secondary: #d1d1d6;
+  --ink-muted: #8e8e93;
+  --ink-inverse: #ffffff;
+
+  --border-hairline: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --border-accent: #2997ff;
+
+  --accent: #2997ff;
+  --accent-focus: #2997ff;
+  --accent-soft: rgba(41, 151, 255, 0.16);
+  --emerald: #2997ff;
+  --emerald-soft: rgba(41, 151, 255, 0.16);
+  --teal: #2997ff;
+  --teal-soft: rgba(41, 151, 255, 0.16);
+  --coral: #ff453a;
+  --coral-soft: rgba(255, 69, 58, 0.16);
+  color-scheme: dark;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    color: var(--ink-primary);
+    font-family: "SF Pro Text", system-ui, -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    font-feature-settings: "ss03";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--border-hairline);
+  }
+}
+
+.apple-display {
+  font-family: "SF Pro Display", system-ui, -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", sans-serif;
+  font-feature-settings: "ss03";
+}
+
+.font-mono-tabular {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp readable prose sitting cleanly over the restrained Tahoe backdrop */
+.atelier-prose {
+  font-size: 15.5px;
+  font-weight: 400;
+  line-height: 1.56;
+  letter-spacing: -0.014em;
+}
+
+.tahoe-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 18px;
+}
+
+.tahoe-subcard {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
