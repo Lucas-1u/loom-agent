@@ -378,6 +378,20 @@ async def _run_agent_fail(store: WorkflowStore, base: str, ws: str) -> tuple:
     return st, []
 
 
+async def suite_shell_cwd_security(tmp: Path) -> None:
+    print("\n[F] Wave 1 · ShellExecutor 工作区 cwd 越界拦截")
+    from backend.workflow.executors import ShellExecutor
+
+    ws = tmp / "wf_ws_sec"
+    ws.mkdir(exist_ok=True)
+    ex = ShellExecutor(workspace=str(ws))
+    bad = await ex.run({"command": "echo hi", "cwd": ".."}, timeout_s=5)
+    check(not bad.ok and "允许范围" in bad.error, f"★★ shell 步骤 cwd='..' 越界被拦截（{bad.error}）")
+    ok_res = await ex.run({"command": "echo wf-ok", "cwd": "."}, timeout_s=10)
+    check(ok_res.ok and "wf-ok" in str((ok_res.value or {}).get("stdout", "")),
+          "★ shell 步骤工作区内 cwd='.' 正常执行")
+
+
 # --------------------------------------------------------------------------- #
 async def amain() -> int:
     parser = argparse.ArgumentParser(description="Loom 工作流自检")
@@ -393,6 +407,7 @@ async def amain() -> int:
         await suite_cancel_store(store, base, tmp)
         await suite_recovery(store, base, tmp)
         await suite_agent(store, base, tmp)
+        await suite_shell_cwd_security(tmp)
     finally:
         srv.shutdown()
         store.close()

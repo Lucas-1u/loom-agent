@@ -233,6 +233,8 @@ class HistoryQuery:
         base = " FROM task_projections p JOIN tasks t ON t.task_id = p.task_id" + clause
 
         with self._conn() as con:
+            pcols = {r["name"] for r in con.execute("PRAGMA table_info(task_projections)").fetchall()}
+            cached_expr = "SUM(p.cached_tokens) AS cache_t," if "cached_tokens" in pcols else "0 AS cache_t,"
             head = con.execute(
                 "SELECT COUNT(*) AS tasks,"
                 "  SUM(CASE WHEN p.status='done'    THEN 1 ELSE 0 END) AS done,"
@@ -241,6 +243,7 @@ class HistoryQuery:
                 "  SUM(p.prompt_tokens)     AS pt,"
                 "  SUM(p.completion_tokens) AS ct,"
                 "  SUM(p.reasoning_tokens)  AS rt,"
+                f"  {cached_expr}"
                 "  SUM(p.llm_calls)         AS lc,"
                 "  SUM(p.tool_call_count)   AS tc,"
                 "  SUM(p.tool_result_count) AS rc,"
@@ -288,6 +291,8 @@ class HistoryQuery:
         # ★ 为什么不用墙钟做分母：墙钟里混着用户等 ask_user、调度、落盘等等，
         #   算进去会让"模型 40%"这种数字失去解释力 —— 你没法从 40% 推出该优化谁。
         busy_ms = llm_ms + tool_ms
+        prompt_t = _i(head["pt"])
+        cached_t = _i(head["cache_t"])
         return {
             "range": {"days": span, "since": since},
             "scope": workspace or "all",
@@ -298,9 +303,11 @@ class HistoryQuery:
                 "aborted": _i(head["aborted"]),
                 # 成功率只按"已结束的任务"算：running 不该算进分母
                 "success_rate": round(done / total, 3) if total else 0.0,
-                "prompt_tokens": _i(head["pt"]),
+                "prompt_tokens": prompt_t,
                 "completion_tokens": _i(head["ct"]),
                 "reasoning_tokens": _i(head["rt"]),
+                "cached_tokens": cached_t,
+                "cache_hit_rate": round(cached_t / prompt_t, 3) if prompt_t > 0 else 0.0,
                 "llm_calls": calls,
                 "tool_calls": _i(head["tc"]),
                 "events": _i(head["ec"]),

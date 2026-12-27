@@ -248,32 +248,44 @@ class ContextBuilder:
         include_reminder: bool = True,
         phase_hint: str = "",
         compress_before_idx: int | None = None,
+        prior_messages: list[Message] | None = None,
+        goal_after_prefix: int = 0,
     ) -> list[Message]:
         """
         组装消息序列（严格按稳定 → 易变排列，最大化 KV Prompt Cache 前缀命中率）。
 
         参数 history 是「已发生的轮次消息」（由 AgentCore 累积维护）。
-        ★ 为什么不从 state.tool_events 重建 history？
-          因为 tool 消息的内容（完整文件内容）比 ToolEvent.summary 大得多，
-          重建会丢信息。所以 history 单独维护，state 只存摘要。
-          这也解释了为什么 State ≠ messages —— 两者信息量不同，各有用途。
+        `prior_messages` 用于同 Session 多轮对话衔接（排在当前 goal 之前，只追加不篡改前缀）；
+        `goal_after_prefix` 用于改写目标的分支任务（把新 goal 放在分支历史前缀之后，保持时间顺序）。
         """
-        msgs: list[Message] = [Message.system(system_prompt), Message.user(state.goal)]
+        msgs: list[Message] = [Message.system(system_prompt)]
 
-        # ---- 项目资料（M3：检索结果，参考用，非指令）---------------------
-        # ★ 放在 user 之后、history 之前：非 PLAN 任务全程不变，PLAN 任务在
-        #   ACT 阶段起全程不变，保证与后续 append-only history 组成稳定前缀。
-        knowledge = self.render_knowledge(state)
-        if knowledge:
-            msgs.append(Message.system(knowledge))
+        # ---- 同 Session 历史轮次衔接（P0-3：append-only 前缀）--------------
+        if prior_messages:
+            msgs.extend(prior_messages)
 
         # ---- 历史轮次（默认只追加，仅在检查点固定或显式开启滑动时截断）--
         if compress_before_idx is not None:
-            msgs.extend(self.compress_history(history, compress_before_idx=compress_before_idx))
+            rendered_history = self.compress_history(history, compress_before_idx=compress_before_idx)
         elif self.sliding_compress:
-            msgs.extend(self.compress_history(history))
+            rendered_history = self.compress_history(history)
         else:
-            msgs.extend(history)
+            rendered_history = list(history)
+
+        knowledge = self.render_knowledge(state)
+
+        # ---- 当前目标 + 项目资料 + 历史轮次（按时间顺序组装）--------------
+        if goal_after_prefix > 0 and goal_after_prefix <= len(rendered_history):
+            msgs.extend(rendered_history[:goal_after_prefix])
+            msgs.append(Message.user(state.goal))
+            if knowledge:
+                msgs.append(Message.system(knowledge))
+            msgs.extend(rendered_history[goal_after_prefix:])
+        else:
+            msgs.append(Message.user(state.goal))
+            if knowledge:
+                msgs.append(Message.system(knowledge))
+            msgs.extend(rendered_history)
 
         # ---- 动态尾部：当前计划 + 当前进度提醒（最易变，合并放历史之后）--
         # ★ 计划步骤状态（[ ] → [→] → [x]）每轮都在变，必须放到 history 之后，

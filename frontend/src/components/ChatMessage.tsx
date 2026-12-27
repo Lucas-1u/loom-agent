@@ -11,9 +11,23 @@ import { Markdown } from "./Markdown";
  */
 export function ChatMessage({ msg }: { msg: Message }) {
   if (msg.role === "user") {
+    const isSteer = msg.kind === "steer";
     return (
       <div className="loom-enter flex justify-end">
-        <div className="max-w-[76%] rounded-2xl rounded-br-md border border-tone-blue/25 bg-tone-blue/10 px-3.5 py-2">
+        <div
+          className={[
+            "max-w-[76%] rounded-2xl rounded-br-md border px-3.5 py-2",
+            isSteer
+              ? "border-tone-amber/35 bg-tone-amber/10"
+              : "border-tone-blue/25 bg-tone-blue/10",
+          ].join(" ")}
+        >
+          {isSteer && (
+            <div className="mb-1 flex items-center gap-1 text-[10.5px] font-medium text-tone-amber">
+              <span className="font-mono">↳</span>
+              <span>运行中插话纠偏</span>
+            </div>
+          )}
           <p className="selectable whitespace-pre-wrap break-words text-[13px] leading-[1.7] text-slate-100">
             {msg.content}
           </p>

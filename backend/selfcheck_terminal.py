@@ -298,6 +298,55 @@ def suite_registry() -> None:
     check("terminal" not in reg2.names, "terminal=False 时不注册（可关闭）")
 
 
+async def suite_acl_wave1_regressions(tmp: Path) -> None:
+    print("\n[F] Wave 1 · ACL spawn_error 透出 / desktop 模式 / 大输出不死锁")
+    from backend.tools.base import ToolContext
+    from backend.tools.exec.terminal import make as make_terminal
+    from backend.sandbox import acl
+
+    ws = tmp / "acl_w1_ws"
+    ws.mkdir(exist_ok=True)
+    tool = make_terminal(acl_mode="workspace-write")
+    ctx = ToolContext(workspace=str(ws), session_mode="workspace-write")
+
+    # 1) spawn_error 透出（Git Bash 与 ACL 不兼容）不再只报模糊的“退出码 -1”
+    try:
+        from backend.tools.exec.shells import detect_shell
+        detect_shell("bash")
+        has_bash = True
+    except Exception:
+        has_bash = False
+    if has_bash:
+        r_bash = await tool.run({"command": "echo hi", "shell": "bash"}, ctx)
+        check(
+            not r_bash.ok
+            and "Git Bash" in r_bash.summary
+            and bool((r_bash.data or {}).get("spawn_error")),
+            f"★★ TerminalTool 透出 spawn_error（{r_bash.summary[:50]}）",
+        )
+
+    # 2) ACL 模式接受 desktop 且 >12KB 大输出持续排空管道不死锁、保留尾部
+    if acl.HAVE_PYWIN32:
+        import sys as _sys
+        import time as _t
+        ctx_desk = ToolContext(workspace=str(ws), session_mode="desktop")
+        t0 = _t.perf_counter()
+        r_big = await tool.run(
+            {
+                "command": f'& "{_sys.executable}" -c "print(\'A\' * 40000 + \'END_OK\')"',
+                "shell": "powershell",
+                "timeout": 10,
+            },
+            ctx_desk,
+        )
+        dur = _t.perf_counter() - t0
+        out_txt = str((r_big.data or {}).get("stdout", ""))
+        check(
+            r_big.ok and dur < 8.0 and "END_OK" in out_txt,
+            f"★★ ACL desktop 模式 + 40KB 输出不死锁且保留尾部（ok={r_big.ok}, {dur:.2f}s）",
+        )
+
+
 # --------------------------------------------------------------------------- #
 async def amain() -> int:
     parser = argparse.ArgumentParser(description="Loom Terminal Tool 自检")
@@ -311,6 +360,7 @@ async def amain() -> int:
         await suite_security(tmp, ws)
         await suite_agent(tmp)
         suite_registry()
+        await suite_acl_wave1_regressions(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

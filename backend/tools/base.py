@@ -211,14 +211,15 @@ class ToolResult:
                     else json.dumps(self.data, ensure_ascii=False, indent=2, default=str)
                 )
                 text = "\n".join(parts) + "\n\n" + body
-                if len(text) > max_chars:
+                if max_chars > 0 and len(text) > max_chars:
                     text = text[:max_chars] + f"\n\n…（内容被截断，原长 {len(text)} 字符）"
                 return text
-            return "\n".join(parts)[:max_chars]
+            out = "\n".join(parts)
+            return out[:max_chars] if max_chars > 0 else out
 
         # 成功：优先喂 data（内容），没有 data 就喂 summary
         if self.data is None:
-            return self.summary[:max_chars]
+            return self.summary[:max_chars] if max_chars > 0 else self.summary
 
         if isinstance(self.data, str):
             body = self.data
@@ -226,7 +227,7 @@ class ToolResult:
             body = json.dumps(self.data, ensure_ascii=False, indent=2, default=str)
 
         text = f"{self.summary}\n\n{body}"
-        if len(text) > max_chars:
+        if max_chars > 0 and len(text) > max_chars:
             text = text[:max_chars] + f"\n\n…（内容被截断，原长 {len(text)} 字符）"
         return text
 
@@ -303,6 +304,15 @@ class Tool(ABC):
     parameters: dict[str, Any] = {}
     # ★ 权限边界由「是否有副作用」决定，而不是由工具名决定
     risk: RiskLevel = RiskLevel.READ
+    # ★ 是否允许在同一轮与其它只读工具并发执行（None = 按 risk == READ 自动推断）
+    concurrency_safe: bool | None = None
+
+    @property
+    def is_concurrency_safe(self) -> bool:
+        """是否可安全与其它只读工具经 asyncio.gather 并发执行。"""
+        if self.concurrency_safe is not None:
+            return bool(self.concurrency_safe)
+        return self.risk is RiskLevel.READ
 
     @property
     def needs_approval(self) -> bool:

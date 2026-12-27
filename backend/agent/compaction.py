@@ -214,6 +214,22 @@ def build_state_block(state: TaskState) -> str:
     if cons:
         lines.append("\n## 用户约束（不可违反）\n" + "\n".join(f"- {c}" for c in cons))
 
+    steers = getattr(state, "steering_notes", None) or []
+    if steers:
+        steer_lines: list[str] = []
+        for s in steers[-10:]:
+            if isinstance(s, dict):
+                txt = str(s.get("text") or "").strip()
+                t = int(s.get("turn") or 0)
+                if txt:
+                    steer_lines.append(f"- [t{t}] {txt}" if t > 0 else f"- {txt}")
+            else:
+                txt = str(s or "").strip()
+                if txt:
+                    steer_lines.append(f"- {txt}")
+        if steer_lines:
+            lines.append("\n## 用户运行中补充指令（Mid-Run Steer，仍须遵守）\n" + "\n".join(steer_lines))
+
     if state.scope_conflicts:
         lines.append("\n## 范围冲突（需要用户授权，不要擅自扩大权限）")
         for c in state.scope_conflicts[:6]:

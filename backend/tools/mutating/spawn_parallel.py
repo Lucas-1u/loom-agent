@@ -36,9 +36,9 @@ class SpawnParallelTool(Tool):
     description = (
         "**并行派生多个子任务**去完成多个可以独立验收的子目标。"
         "所有子任务同时启动、并发执行，等待全部完成后返回聚合结果。"
-        "每个子任务有自己的 task_id、预算、审批和证据。"
+        "每个子任务有自己的 task_id、独立预算与证据。"
         "返回内容包含每个子任务的结果信封 + 聚合统计（完成数/拒绝数/超时数）。"
-        "约束：并行数量受上限约束；子任务不能绕过审批与预算。"
+        "约束：并行数量受上限约束；子任务强制继承父任务的权限模式、路径约束与预算限制。"
     )
     parameters = {
         "type": "object",
@@ -52,6 +52,18 @@ class SpawnParallelTool(Tool):
                 "type": "array",
                 "items": {"type": "string"},
                 "description": "（可选）进一步收窄子任务可写的路径；不传则继承父任务的约束。",
+            },
+            "read_only": {
+                "type": "boolean",
+                "description": "（可选）设为 true 时全部并行子代理以严格只读隔离模式运行（适合并发调研，零写冲突）。",
+            },
+            "max_turns": {
+                "type": "integer",
+                "description": "（可选）收窄每个子任务的最大轮次配额（不能超过父任务与全局子任务上限）。",
+            },
+            "max_tool_calls": {
+                "type": "integer",
+                "description": "（可选）收窄每个子任务的最大工具调用次数配额（不能超过父任务与全局子任务上限）。",
             },
         },
         "required": ["goals"],
@@ -107,6 +119,8 @@ class SpawnParallelTool(Tool):
                 effective_allowed = req_allowed or parent_allowed
             effective_forbidden = list(ctx.forbidden_paths) if ctx.forbidden_paths else None
 
+            req_max_turns = args.get("max_turns")
+            req_max_tools = args.get("max_tool_calls")
             result = await spawner.spawn_parallel(
                 goals=goals,
                 parent_task_id=ctx.task_id,
@@ -116,6 +130,9 @@ class SpawnParallelTool(Tool):
                 session_mode=getattr(ctx, "session_mode", ""),
                 registry=getattr(ctx, "registry", None),
                 cancel_event=getattr(ctx, "cancel_event", None),
+                read_only=bool(args.get("read_only", False)),
+                max_turns=int(req_max_turns) if isinstance(req_max_turns, int) and not isinstance(req_max_turns, bool) else None,
+                max_tool_calls=int(req_max_tools) if isinstance(req_max_tools, int) and not isinstance(req_max_tools, bool) else None,
             )
             data = result.to_dict()
 

@@ -1,64 +1,15 @@
 """
-Loom Agent v0.1 · Agent Core（五阶段状态机）
+Loom Agent · Agent Core（瘦内核单循环 + 声明式 Hooks 编排）
 
-★ 这是整个项目的核心。读懂这个文件，就读懂了现代 Agent 的骨架。
+默认采用前沿 Coding Agent 瘦内核模式：
+  - 单循环执行（`orchestrator="loop"`，零 LangGraph 启动开销；`graph`/`legacy` 保留可选）
+  - 稳定静态前缀（`LOOM.md`/`AGENTS.md` 分层记忆 + 稳定 `tools[]` schema 保 KV Cache）
+  - 连续只读工具并发批处理（`tool_batch`）+ 运行中插话纠偏（`steering`）
+  - 生命周期 Hooks（`PreToolUse` / `PostToolUse` / `Stop`）承接确定性验证，前置 `PLAN` 与独立 `REFLECT` 默认关闭（可显式开启）
 
-────────────────────────────────────────────────────────────────
-五阶段循环
-────────────────────────────────────────────────────────────────
-    用户任务
-       │
-       ▼
-    ┌─ PLAN ────────── 产出计划（不改环境，只看全局）
-    │     │
-    │     ▼
-    │  ┌─ ACT ──────── 决定：调工具 还是 直接作答
-    │  │    │
-    │  │    ├── 要调工具 ──▶ 审批？──▶ OBSERVE（工具结果回灌）
-    │  │    │                    │
-    │  │    │                    └─ 被拒/失败 也回灌，让模型知道
-    │  │    │
-    │  │    └── 不要调工具 ──▶ REFLECT ──▶ 完成？──▶ FINAL ANSWER
-    │  │                                        │
-    │  └────────────────────────────────────────┘ （未完则回 ACT）
-    │
-    └──────────────────────────────────────────（其余终止条件）
-
-★ 与老项目的关键差别
-────────────────────────────────────────────────────────────────
-老项目（stream_handler.py，281 行）是一个「裸 while 循环 + messages 数组」：
-
-    while turn < 30:
-        reply = llm(messages, tools)
-        if reply.tool_calls:
-            for tc in reply.tool_calls: result = dispatch(tc)   # ← 同步阻塞事件循环
-            messages.append(...)
-        else:
-            return reply.content
-
-三个具体缺失：
-  ① **没有显式 State**。所有状态都在 messages 里，程序无法据此判断。
-  ② **没有 PLAN / REFLECT**。模型走一步看一步，长任务容易迷路。
-  ③ **没有审批**。写入类工具要么不提供，要么直接执行。
-
-Loom 的版本把这些补上，并且把「一切过程都变成事件」作为第一原则 ——
-你看到的不是一个黑盒在跑，而是一条可以逐帧回放的事件流。
-
-────────────────────────────────────────────────────────────────
-终止条件（9 种，全部显式）
-────────────────────────────────────────────────────────────────
-   1. agent_done          模型明确表示完成 → 正常收敛
-   2. no_more_actions     模型既不给结论也没有工具调用（空回复）→ 收尾
-   3. max_turns           轮次预算耗尽
-   4. max_seconds         时长预算耗尽
-   5. max_tool_calls      工具调用总数耗尽
-   6. repeated_call       重复指纹熔断
-   7. too_many_errors     连续错误过多
-   8. model_error         模型层不可重试错误
-   9. cancelled           外部取消（用户中断）
-
-★ 每一种都要有明确的 end_reason。调试 Agent 时，
-  「它为什么停了」是最高频的问题，含糊其辞会浪费大量时间。
+所有过程均以结构化 `Event` 经 `EventBus` 发出，且显式标记 `end_reason`（`agent_done` /
+`no_more_actions` / `budget_*` / `repeated_call` / `too_many_errors` / `model_error` /
+`verification_failed` / `hook_stop_failed` / `cancelled`）。
 """
 
 from __future__ import annotations
@@ -79,7 +30,7 @@ from ..models.adapter import ImageRef, Message, ModelAdapter, ModelError, ToolCa
 from ..tools.base import ErrorKind, ToolContext, ToolResult
 from ..tools.path_safety import normalize_root
 from ..tools.registry import ToolRegistry, execute
-from . import audit_gate, budget_policy, rag_coordinator, read_cache
+from . import audit_gate, budget_policy, hooks, project_memory, rag_coordinator, read_cache, steering, tool_batch
 from .approval import args_fingerprint  # noqa: F401  # 保留导出：历史代码/测试可能引用
 from .context import ContextBuilder, TurnBuilder, phase_hint
 from .policy import Policy, make_context
@@ -91,7 +42,7 @@ from .compaction import (
 )
 from .history_log import (HistorySink, StoreHistorySink, dump_entries,
                           entries_to_messages, find_tool_call_gaps,
-                          messages_to_entries)
+                          has_rewritten_branch_goal, messages_to_entries)
 from .intent import (classify_intent, detect_scope_conflicts,
                      extract_scoped_allowed, extract_scoped_forbidden)
 from .scope import hits as _scope_hits, norm_rel as _scope_norm, scan_tree, within_allowed
@@ -150,58 +101,36 @@ class AgentConfig:
         max_errors: int = 5,
         approval_timeout_s: float = 180.0,
         min_evidence: int = 1,
-        # 默认关闭前置 PLAN 阶段与机器自动打勾，统一收敛到模型自维护的 update_todo 清单；
-        # 保留开关仅用于显式对照实验与历史单测兼容。
+        # 默认瘦内核：关闭前置 PLAN 与独立 REFLECT 阶段，编排默认单循环 loop；
+        # 均保留显式开关供对照实验与历史单测兼容。
         use_plan_phase: bool = False,
-        use_reflect_phase: bool = True,
+        use_reflect_phase: bool | None = None,
         fast_path: bool = True,
-        reflect_mode: str = "auto",
+        reflect_mode: str = "never",
         reflect_every_n_turns: int = 4,
         max_verification_retries: int = 2,
+        verification_mode: str = "auto",
+        max_hook_stop_retries: int = 2,
+        hooks: Any = None,
         stream: bool = True,
-        # ---- 上下文压缩（第五批）-------------------------------------
-        # context_window > 0 时按用户设定的 token 窗口（默认 80% 真实 prompt_tokens）触发压缩；
-        # 0 = 沿用下方字符阈值（单元测试与兜底）。
         context_window: int = 0,
         compact_max_chars: int = 60_000,
         compact_keep_turns: int = 3,
         compact_long_turn_chars: int = 20_000,
-        # ---- 主模型视觉（对比表 #12）------------------------------------
-        # False = 图片不进上下文（当前 spark-x2.6 就是这样）；
-        # True  = 工具产出的图片以引用形式进主对话，超出 keep 张数的自动卸载。
         main_vision: bool = False,
         image_keep_recent: int = 24,
-        # ---- 预算续期（有界多次 + 多轴联动预续期）----------------------
         budget_extend_turns: int = 10,
         budget_extend_tool_calls: int = 20,
         budget_max_extensions: int = -1,
         budget_extend_enabled: bool = True,
-        # ---- 桌面模式专属预算（desktop 权限模式用）----------------------
-        # ★ 桌面控制是多轮"截图→定位→点击→验证"往返，300s 天然偏紧。
-        #   desktop 模式启动时覆盖 config 的 max_seconds/turns/tool_calls。
-        #   **0 = 不设上限**（用户 2026-11-13 要求）：仍有软熔断/连续错误/
-        #   无进展终止三个刹车，它们只看"有没有推进"，不看跑了多久。
         desktop_max_seconds: float = 0.0,
         desktop_max_turns: int = 0,
         desktop_max_tool_calls: int = 0,
-        # ---- 秒数预算有界续期（大任务长思考兜底）------------------------
-        # ★ 轮次续期已有；秒数此前无续期，一过墙钟上限直接砍。补一个同构的
-        #   有界续期：仍在推进且无循环/冲突/停滞就续一次 +budget_extend_seconds。
         budget_extend_seconds: float = 180.0,
-        # ---- 编排引擎（M1 / M4.3）：graph 默认；legacy 为显式兜底 ----
-        orchestrator: str = "graph",
-        # ---- 项目知识检索（M3）：任务开始时是否自动检索用户目标 ----------
-        # 默认关闭（改为工具化按需检索，避免多题/大工作区跨目录误注入与锚定污染）；
-        # 需要预检索时可通过 LOOM_RAG_AUTO=1 或显式 rag_auto=True 打开。
+        orchestrator: str = "loop",
         rag_auto: bool = False,
-        # ---- Checkpoint（P0）：跨进程恢复策略 ----
-        # ★ 以前这里**没有**这个字段：TaskRuntime 用 getattr(config, "checkpoint", None)
-        #   读它，永远拿到 None → 服务端 checkpoint 一次都没落过盘
-        #   （比"只写不读"更糟：连写都没发生）。显式声明 + 由 __main__ 注入。
+        spill: Any = None,
         checkpoint: Any = None,
-        # ---- Skill 技能（对比表 #24）：三级渐进披露 ------------------------
-        # ★ 与 checkpoint 同一个坑：不显式声明，调用方传了也白传
-        #   （getattr(cfg, "skills", None) 恒为 None → 技能永远为空）。
         skills: Any = None,
     ) -> None:
         self.max_turns = max_turns
@@ -211,16 +140,24 @@ class AgentConfig:
         self.max_errors = max_errors
         self.approval_timeout_s = approval_timeout_s
         self.min_evidence = min_evidence
-        # PLAN / REFLECT 可关：便于对比「有无规划阶段」的效果差异 —— 这是学习项目该有的开关
         self.use_plan_phase = use_plan_phase
-        self.use_reflect_phase = use_reflect_phase
         self.fast_path = fast_path
-        mode_norm = (reflect_mode or "auto").strip().lower()
-        self.reflect_mode = mode_norm if mode_norm in ("auto", "always", "never") else "auto"
+        mode_norm = (reflect_mode or "never").strip().lower()
+        if mode_norm not in ("auto", "always", "never"):
+            mode_norm = "never"
+        if use_reflect_phase is None:
+            self.use_reflect_phase = mode_norm != "never"
+        else:
+            self.use_reflect_phase = bool(use_reflect_phase)
+            if self.use_reflect_phase and mode_norm == "never":
+                mode_norm = "auto"
+        self.reflect_mode = mode_norm
         self.reflect_every_n_turns = max(0, int(reflect_every_n_turns))
-        # 完成验证闸门：最后一次命令失败时，最多驳回几次"任务完成"的说法。
-        # 0 = 关闭（对照实验用）
         self.max_verification_retries = max_verification_retries
+        vmode = (verification_mode or "auto").strip().lower()
+        self.verification_mode = vmode if vmode in ("auto", "hooks", "heuristic", "off") else "auto"
+        self.max_hook_stop_retries = max(0, int(max_hook_stop_retries))
+        self.hooks = hooks
         self.stream = stream
         self.context_window = max(0, int(context_window or 0))
         self.compact_max_chars = compact_max_chars
@@ -238,16 +175,18 @@ class AgentConfig:
         self.budget_extend_seconds = budget_extend_seconds
         self.orchestrator = orchestrator
         self.rag_auto = rag_auto
+        self.spill = spill
         self.checkpoint = checkpoint
         self.skills = skills
 
     @classmethod
     def from_budget_config(cls, b: Any, **overrides: Any) -> "AgentConfig":
         cfg = cls(
-            orchestrator=getattr(b, "orchestrator", "graph"),
+            orchestrator=getattr(b, "orchestrator", "loop"),
             fast_path=getattr(b, "fast_path", True),
-            reflect_mode=getattr(b, "reflect_mode", "auto"),
+            reflect_mode=getattr(b, "reflect_mode", "never"),
             reflect_every_n_turns=getattr(b, "reflect_every_n_turns", 4),
+            verification_mode=getattr(b, "verification_mode", "auto"),
             context_window=getattr(b, "context_window", 0),
             compact_max_chars=getattr(b, "compact_max_chars", 60_000),
             compact_keep_turns=getattr(b, "compact_keep_turns", 3),
@@ -486,10 +425,15 @@ class AgentCore:
         # 运行期状态（每次 run 重置）
         self._state: TaskState | None = None
         self._history: list[Message] = []
+        self._prior_messages: list[Message] = []
+        self._goal_after_prefix: int = 0
         self._system_prompt: str = ""
         self._last_prompt_tokens: int = 0
-        # 取消事件：__init__ 就创建（cancel() 不依赖 run() 已启动）
+        self._total_cached_tokens: int = 0
+        # 取消事件、运行中插话队列（Wave 2）与声明式 Hooks 引擎（Wave 3）
         self._cancel_event: asyncio.Event = asyncio.Event()
+        self._steer_inbox: steering.SteerInbox = steering.SteerInbox()
+        self._hooks: hooks.HookEngine = hooks.HookEngine([], enabled=False)
 
     # ===================================================================== #
     # 公开属性
@@ -507,6 +451,32 @@ class AgentCore:
             self._cancel_event.set()
         # 步骤 5：审批已移除，不再需要 cancel_all。
 
+    def steer(self, text: str) -> dict[str, Any]:
+        """运行中插入用户纠偏指令（FIFO 入队，在下一个安全检查点注入历史）。"""
+        state = self._state
+        if state is None or state.status in (TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.ABORTED):
+            return {"accepted": False, "reason": "task_not_running", "note": "任务未在运行中，无法插话"}
+        try:
+            msg = self._steer_inbox.enqueue(text, turn=state.turn)
+        except ValueError:
+            return {"accepted": False, "reason": "empty_message", "note": "插话内容不能为空"}
+        except OverflowError:
+            return {"accepted": False, "reason": "queue_full", "note": "待处理插话过多，请稍候再试"}
+        self.bus.user_steer(
+            msg.steer_id, msg.text, status="queued",
+            pending_count=self._steer_inbox.pending_count(), turn=state.turn,
+        )
+        return {
+            "accepted": True,
+            "steer_id": msg.steer_id,
+            "text": msg.text,
+            "pending": self._steer_inbox.pending_count(),
+            "turn": state.turn,
+        }
+
+    def _drain_steers(self, state: TaskState) -> list[Any]:
+        return steering.apply_pending_steers(self._steer_inbox, self._history, state, self.bus)
+
     # ===================================================================== #
     # 主循环
     # ===================================================================== #
@@ -521,39 +491,22 @@ class AgentCore:
         task_id: str = "",
         session_mode: str = "",
         resume: Any = None,
+        seed_entries: list[dict[str, Any]] | None = None,
+        prior_messages: list[Message] | None = None,
+        initial_steers: list[str] | None = None,
     ) -> TaskState:
         """
-        跑一个完整任务，返回最终 TaskState。
-
-        这是唯一入口。所有阶段在内部串联。
-
-        `allowed_paths` / `forbidden_paths`（第二批新增，相对工作区）：
-          · 默认 `allowed=["."]`、`forbidden=[]` → 行为与之前完全一致
-          · forbidden 会在 Policy 层**直接拦下**写入；allowed 只在事后审计里标记
-
-        `session_mode`（步骤 6）：read-only | workspace-write | full-access
-          · 空字符串 = 默认 workspace-write（与历史行为一致）
-          · 非法值 → 抛 ValueError（不静默降级，避免"以为只读实际能写"）
-          · ★ 模式是**环境配置**，不是 Policy 关卡（docs/22 §4.2）
-
-        `resume`（2026-11-11）：`checkpoint.ResumePlan` 或 None。
-          · 非空 = **接着中断现场跑**：状态/计划/历史/基线全部来自 checkpoint，
-            不再重新分类意图、不重置预算用量、不重跑已执行过的工具；
-          · 只有 `plan_resume()` 判定 `safe_to_resume=True` 时才应该传进来 ——
-            本方法信任调用方已经过了安全闸门（core 不重新判一遍，避免两处口径漂移）。
-
-        编排引擎由 <code>self.config.orchestrator</code> 决定（M1）：
-          · graph（默认，M4.3 起）= LangGraph 引擎，节点与下列 AgentCore 阶段方法一一对应；
-          · legacy = 原有 _loop 主循环，需显式设置 LOOM_ORCHESTRATOR=legacy（保留为兜底）
+        跑一个完整任务并返回最终 TaskState。
+        编排引擎默认 `loop`（瘦单循环内核，零 LangGraph 开销）；`legacy` 为兼容别名，`graph` 为可选 LangGraph 适配。
         """
         # ---- 编排引擎选择（M1/M2）----------------------------------------
         # ★ 合法值校验在配置层（validate_orchestrator）；这里只分派。
         # ★ graph 引擎异常直接向上抛 → 由下方顶层 except 收尾为 failed，
         #   绝不静默切回 legacy 重跑（工具副作用可能已经发生）。
-        orch = getattr(self.config, "orchestrator", "graph")
-        if orch not in ("legacy", "graph"):
+        orch = getattr(self.config, "orchestrator", "loop")
+        if orch not in ("loop", "legacy", "graph"):
             raise ValueError(
-                f"未知的编排器配置：{orch!r}（合法值：legacy | graph）"
+                f"未知的编排器配置：{orch!r}（合法值：loop | legacy | graph）"
             )
 
         # ---- 初始化 -----------------------------------------------------
@@ -612,7 +565,7 @@ class AgentCore:
         # ---- 技能库扫描 & 用户 `/skill` 显式选择解析 --------------------
         # ★ 必须早于 min_evidence / fast_path 判定：用户显式选中 `/skill` 时，
         #   哪怕只带简短指令，也不走"纯聊天 fast-path"，保证工具链与证据门禁生效。
-        from ..prompts.system import build_system_prompt, tool_line
+        from ..prompts.system import build_system_prompt
         from ..skills import SkillLibrary, parse_slash_skills, render_skill
 
         self._skills = SkillLibrary.from_config(
@@ -650,6 +603,8 @@ class AgentCore:
 
         self._state = state
         self._history = []
+        self._prior_messages = list(prior_messages or [])
+        self._goal_after_prefix = 0
         # 清理复用实例跨任务时残留的已修剪 tool_call_id 集合
         self._pruner_config.shadowed_tool_call_ids.clear()
         self._resumed_from = int(resume.report.checkpoint_seq) if resumed else 0
@@ -663,11 +618,20 @@ class AgentCore:
             summarizer=self._summarize_history,
         )
         self._last_prompt_tokens = 0
+        self._total_cached_tokens = 0
         # ---- 历史持久化（M1）：sink 在 __init__ 注入；这里只重置游标 ------
         self._history_persisted = 0
         self._history_seq = 0
         self._tool_turns_since_reflect = 0
         self._cancel_event.clear()
+        self._steer_inbox.clear()
+        cfg_hooks = getattr(self.config, "hooks", None)
+        if isinstance(cfg_hooks, hooks.HookEngine):
+            self._hooks = cfg_hooks
+        elif isinstance(cfg_hooks, list):
+            self._hooks = hooks.HookEngine(cfg_hooks, enabled=True)
+        else:
+            self._hooks = hooks.load_hook_engine(root)
         self.bus.bind_task(state.task_id)
 
         # ---- 恢复：把中断前的对话与基线接管回来 ---------------------------
@@ -685,18 +649,28 @@ class AgentCore:
             self._history = [resumed_marker] + self._history[1:]
             self._history_persisted = len(self._history)  # 这些消息已在库里，不重写
             state.baseline_files = dict(resume.baseline_files or {})
+        elif seed_entries:
+            # P0-2：分支任务已提前写入前缀（含原 goal / 放弃路径摘要），启动时装载并对齐游标避免首轮覆盖
+            seed_msgs = entries_to_messages(seed_entries)
+            if seed_msgs and not find_tool_call_gaps(seed_msgs):
+                self._history = list(seed_msgs)
+                self._history_persisted = len(self._history)
+                self._history_seq = max((int(e.get("seq") or 0) for e in seed_entries), default=0)
+                if has_rewritten_branch_goal(seed_entries):
+                    self._goal_after_prefix = len(self._history)
 
-        # ---- 系统提示 ---------------------------------------------------
-        tool_lines = [tool_line(self.registry.get(n)) for n in sorted(self.registry.names)]
+        # ---- 系统提示（工具完整 Schema 已由 API tools[] 提供，不再在系统提示词重复贴 tool_lines）----
         self._system_prompt = build_system_prompt(
             workspace=root,
-            tool_lines=tool_lines,
             extra_rules=self.extra_rules,
             rag=self.knowledge is not None,
             session_mode=state.session_mode,
             skill_catalog=self._skills.catalog_text(),
             preloaded_skills=[render_skill(s) for s in self._preloaded_skills],
             mcp_instructions=None if self._is_fast_path(state) else self.registry.mcp_instructions(),
+            project_memory=project_memory.load_project_memory_block(
+                root, allowed_paths=state.allowed_paths
+            ),
         )
 
         # ---- 主模型视觉协议（对比表 #12）--------------------------------
@@ -728,6 +702,8 @@ class AgentCore:
             **({"resumed": True, "resumed_from_turn": resume.report.resumed_from_turn,
                 "checkpoint_seq": resume.report.checkpoint_seq} if resumed else {}),
         )
+        for raw_s in (initial_steers or ()):
+            self.steer(raw_s)
 
         # ---- 步骤 6：广播权限模式 ---------------------------------------
         # ★ 模式是**环境配置**，不是 Policy 关卡（docs/22 §4.2）。
@@ -846,6 +822,16 @@ class AgentCore:
         # ★ 为什么在 run 开头就定：意图决定了后面每一步怎么验证
         #   （诊断任务不该被"测试失败"拦，修复任务不能只凭 exit_code=0 收尾）。
         #   分类只用**用户写的文字**，不看文件变化 —— 后者是结果不是原因。
+        if getattr(self.config, "verification_mode", "auto") == "hooks":
+            from .intent import is_lightweight_chat
+            is_chat, chat_reason = is_lightweight_chat(
+                state.goal, forbidden_paths=state.forbidden_paths, allowed_paths=allowed_paths,
+            )
+            if is_chat:
+                state.intent = "chat"
+                state.intent_confidence = "high"
+                state.intent_reasons = [chat_reason]
+            return
         verdict = classify_intent(state.goal, forbidden_paths=state.forbidden_paths)
         state.intent = verdict.intent
         state.intent_confidence = verdict.confidence
@@ -914,6 +900,8 @@ class AgentCore:
 
     def _should_reflect(self, state: TaskState) -> tuple[bool, str]:
         """双引擎共用的反思判定：支持 auto（按需）/ always（每轮）/ never（关闭）。"""
+        if self._steer_inbox.has_pending():
+            return False, "user_steer_pending"
         if not self.config.use_reflect_phase:
             return False, "disabled"
         mode = getattr(self.config, "reflect_mode", "auto")
@@ -1063,7 +1051,7 @@ class AgentCore:
 
         msgs = await self._prepare_messages(
             state,
-            history=[],
+            history=self._history,
             include_plan=False,
             include_reminder=False,
             phase_hint=phase_hint("plan"),
@@ -1143,6 +1131,7 @@ class AgentCore:
     # ===================================================================== #
     async def _act_phase(self, state: TaskState) -> Any:
         """ACT 阶段：问模型要下一步动作。返回 ModelReply，失败返回 None。"""
+        self._drain_steers(state)
         # ★ M2.2：ACT 的阶段提示改为**每轮都给**。
         #   旧写法是 `if not state.tool_events` —— 第一次工具调用之后就再也不提示
         #   "现在处于 ACT 阶段"，而 PLAN/REFLECT/FINAL 三种提示是无条件给的。
@@ -1173,16 +1162,7 @@ class AgentCore:
     # 工具执行（含审批）
     # ===================================================================== #
     async def _execute_tools(self, state: TaskState, reply: Any) -> None:
-        """
-        执行模型请求的所有工具调用。
-
-        ★ 为什么 for 循环里调 `await` 而不是 gather 并发？
-          ① v0.1 的哲学是「**一次一个动作，看清结果再继续**」。
-             并发调用会让事件流交错，学习时看不懂。
-          ② 审批只能串行（用户一次点一个）。
-          ③ 工具之间常有隐含依赖（先列目录才知道读哪个文件）。
-          代价是慢一点，收益是行为可预测、事件流可读。这个交换在学习阶段是划算的。
-        """
+        """执行本轮工具调用：连续只读安全段由 tool_batch 并发执行，写/副作用工具严格串行。"""
         calls: list[ToolCall] = reply.tool_calls
         if self._is_fast_path(state) and not state.baseline_files:
             # Fast-Path 对话任务若中途意外调用了工具，执行前懒补采一次文件基线
@@ -1201,14 +1181,20 @@ class AgentCore:
         if ref is not None:
             self._checkpoint_count += 1
 
-        for tc in calls:
-            # ---- 该调用是否已被拒绝/失败（要保证 tool 消息数量对齐）----
-            result = await self._one_tool_call(state, tc)
+        spill_active = bool(self._spill_store is not None and self._spill_policy_config.enabled)
+        raw_limit = 2_000_000 if spill_active else MAX_TOOL_RESULT_CHARS
+        executed: list[tuple[ToolCall, ToolResult | None]] = []
+        for is_parallel, group in tool_batch.partition_tool_calls(self.registry, calls):
+            if is_parallel:
+                executed.extend(await tool_batch.execute_parallel_batch(self, state, group))
+            else:
+                for tc in group:
+                    executed.append((tc, await self._one_tool_call(state, tc)))
+
+        for tc, result in executed:
             if result is not None:
-                content = result.to_message_content(MAX_TOOL_RESULT_CHARS)
+                content = result.to_message_content(raw_limit)
                 # ---- 读取复用（第五批）：同文件同 hash 读过了就别再塞一遍全文 ----
-                # 先给读取结果加一行标记（path + sha256 + 行数），
-                # 后面靠它判断"上下文里是不是已经有同一份内容了"。
                 if tc.name == "read_file" and result.ok and isinstance(result.data, dict):
                     rp = _scope_norm(str(result.data.get("path") or ""))
                     rh = str(result.data.get("hash") or "")
@@ -1219,11 +1205,9 @@ class AgentCore:
                 if marker:
                     content = marker
                     state.read_reuse_hits += 1
-                # ---- Spill（对齐 DeepSeek Harness dsh-spill-policy）----
-                # 超预算的工具结果：完整存盘 + head/tail 保留 + spill notice。
-                # 只在未命中读取复用时介入（marker 是短文本，无需 spill）。
-                if not marker and content and len(content) > self._spill_policy_config.max_inline_chars:
-                    content, _ref = self._spill_apply(
+                # ---- Spill（P0-1 修复）：完整存盘 + head/tail 保留，存盘失败兜底截断 ----
+                if not marker and spill_active and content and len(content) > self._spill_policy_config.max_inline_chars:
+                    content, _ref = await self._spill_apply(
                         content,
                         tool_name=tc.name,
                         owner=state.task_id,
@@ -1232,6 +1216,9 @@ class AgentCore:
                     )
                     if _ref is not None:
                         self._spill_count += 1
+                    elif len(content) > self._spill_policy_config.max_inline_chars:
+                        lim = self._spill_policy_config.max_inline_chars
+                        content = content[:lim] + f"\n\n…（溢出存盘失败，已降级截断，原长 {len(content)} 字符）"
                 # ★ 对比表 #12：只有确认主模型能看图时，才把图片放进上下文。
                 #   否则图片会以"模型看不见的内容"占着请求体积，纯粹浪费。
                 _imgs = []
@@ -1241,6 +1228,8 @@ class AgentCore:
                         for d in (getattr(result, "images", None) or [])
                         if isinstance(d, dict)
                     ]
+                if getattr(result, "_hook_feedback", ""):
+                    content = (content + "\n\n" + str(result._hook_feedback)).strip()
                 tb.add_tool(tc.id, tc.name, content, images=_imgs or None)
 
         # ★ 补齐缺失的 tool 消息 —— 保证 OpenAI 协议不变量
@@ -1268,84 +1257,27 @@ class AgentCore:
     def _read_cache_header(path: str, h: str, lines: Any) -> str:
         return read_cache.read_cache_header(path, h, lines)
 
-    async def _one_tool_call(self, state: TaskState, tc: ToolCall) -> ToolResult | None:
-        """处理单个工具调用：ACT 事件 → Policy → 审批 → 执行 → OBSERVE 事件。"""
-        # ---- ACT 事件（宣告要做什么）------------------------------------
-        self.bus.act(f"调用 {tc.name}", tool=tc.name, turn=state.turn)
-        # M4.1：MCP 工具带 source（server/tool），内置工具没有这个字段
-        tool_obj = self.registry.get(tc.name)
-        self.bus.tool_call(tc.id, tc.name, tc.arguments, turn=state.turn,
-                           source=getattr(tool_obj, "source", None))
-
-        # ---- Policy 校验 -------------------------------------------------
+    def _build_tool_ctx(self, state: TaskState) -> ToolContext:
         ctx = make_context(state, cancel_event=self._cancel_event)
-        ctx.spawner = self.spawner      # M5：子任务能力随上下文下发（工具不持有全局状态）
-        ctx.registry = self.registry    # 子任务继承父任务当前已按权限模式过滤的注册表
-        ctx.bus = self.bus              # M6：工作流工具用它发 workflow.state 事件
-        ctx.user_input = self._user_input  # ask_user 工具用它挂起等用户回答
-        ctx.skills = getattr(self, "_skills", None)  # skill 工具用它载入技能正文
-        ctx.task_state = state          # update_todo 工具用它写入持久清单与进展笔记
-        # ★ 轮内预算续期防抖：长思考或单轮多工具调用可能在 _pre_turn_check 后跨过
-        #   seconds / tool_calls 阈值；先尝试按进展续期再进 Policy，避免误报预算耗尽吓停模型。
-        mid_violation = state.budget_violation()
-        if mid_violation is not None:
-            mid_kind = mid_violation[0]
-            self._apply_budget_extension(
-                state, mid_kind, self._budget_verdict(state, mid_kind), proactive=False
-            )
-        decision = self.policy.check(
-            tc.name,
-            tc.arguments,
-            state,
-            ctx,
-            parse_error=tc.parse_error,
-        )
+        ctx.spawner = self.spawner
+        ctx.registry = self.registry
+        ctx.bus = self.bus
+        ctx.user_input = self._user_input
+        ctx.skills = getattr(self, "_skills", None)
+        ctx.task_state = state
+        return ctx
 
-        # ---- 被拒绝 → 回灌错误 ------------------------------------------
-        # ★ 步骤 5：审批已移除，decision 不再有 needs_approval。
-        #   拒绝就是拒绝，直接回灌。
-        if not decision.allow:
-            res = decision.result or ToolResult.failure(
-                tc.name, ErrorKind.INTERNAL_ERROR, "策略拒绝但未给出原因"
-            )
-            state.record_tool_call(
-                tc.id, tc.name, tc.arguments,
-                ok=False, summary=res.summary,
-                error_kind=(res.error or {}).get("kind", "policy_denied"),
-            )
-            self.bus.tool_result(
-                tc.id, tc.name, False, res.summary,
-                error=res.error, turn=state.turn,
-            )
-            log.info("策略拒绝 %s：%s", tc.name, decision.reason)
-
-            # ---- 被禁止路径挡住 → 当前步骤标记 BLOCKED -------------------
-            # ★ 为什么单独处理：这是唯一一种"不是模型做不好，而是外部不允许"的失败。
-            #   把它算成步骤失败会误导后续策略（模型会去改别的地方）；
-            #   标记成 blocked，最终报告里能看到"卡在权限上"。
-            if decision.reason == "命中禁止修改路径":
-                state.block_current_step(f"被禁止修改的路径挡住：{res.summary[:160]}")
-            return res
-
-        # ---- 步骤 5：审批已移除，直接执行 --------------------------------
-
-        # ---- 执行 -------------------------------------------------------
-        # ★ M3：search_docs 的检索事件在这里发（工具的"开始/结束"与其它工具一致），
-        #   工具本身不持有 bus，事件形状由 core 统一保证。
-        is_rag = tc.name == "search_docs"
-        if is_rag:
-            self.bus.rag_retrieve(
-                {"query": str(tc.arguments.get("query") or ""), "mode": "tool",
-                 "k": tc.arguments.get("k") or 0, "index": state.rag_index},
-                turn=state.turn,
-            )
-        t0 = time.time()
-        res = await execute(self.registry, tc.name, tc.arguments, ctx)
-        duration_ms = int((time.time() - t0) * 1000)
-        if is_rag:
+    def _commit_tool_result(
+        self,
+        state: TaskState,
+        tc: ToolCall,
+        res: ToolResult,
+        duration_ms: int,
+        *,
+        tool_obj: Any = None,
+    ) -> None:
+        if tc.name == "search_docs":
             self._note_rag_tool_result(state, tc, res, duration_ms)
-
-        # ---- 留痕 -------------------------------------------------------
         ev = state.record_tool_call(
             tc.id, tc.name, tc.arguments,
             ok=res.ok,
@@ -1353,10 +1285,6 @@ class AgentCore:
             error_kind=(res.error or {}).get("kind", ""),
             duration_ms=duration_ms,
         )
-
-        # ---- 执行结果留痕（完成验证闸门的依据）--------------------------
-        # ★ 判定标准是**契约**而不是工具名：凡是 data 里带 exit_code 的，
-        #   都算"一次可验证的执行"。这样以后加别的执行类工具，闸门自动生效。
         if isinstance(res.data, dict) and "exit_code" in res.data:
             state.note_command(
                 self._describe_call(tc),
@@ -1365,8 +1293,6 @@ class AgentCore:
                 turn=state.turn,
                 stderr_tail=str(res.data.get("stderr") or ""),
             )
-
-        # ---- 证据（只算真实工作区观测/执行；update_todo 纯记账不能伪造观测）----
         if res.ok and tc.name != "update_todo":
             state.add_evidence(
                 Evidence(
@@ -1376,10 +1302,8 @@ class AgentCore:
                     ok=True,
                 )
             )
-            # 变更记录
             if isinstance(res.data, dict) and "change" in res.data:
                 from .state import ChangeRecord
-
                 try:
                     cr = res.data["change"]
                     state.change_records.append(
@@ -1396,20 +1320,12 @@ class AgentCore:
                     )
                 except Exception:  # noqa: BLE001
                     log.exception("变更记录解析失败")
-
-            # 工作区发生实质写/删后，使此前命令或读操作的重复计数失效（保留自身指纹以防死循环连写同内容）
             has_change = isinstance(res.data, dict) and "change" in res.data
-            is_mutation = (
-                tool_obj is not None
-                and tool_obj.risk in (RiskLevel.WRITE, RiskLevel.DELETE)
-            )
+            is_mutation = tool_obj is not None and tool_obj.risk in (RiskLevel.WRITE, RiskLevel.DELETE)
             if has_change or is_mutation:
                 state.clear_repeat_counts(keep_fingerprint=ev.fingerprint)
 
-        # ---- 读取缓存维护（第五批）--------------------------------------
         self._track_read_cache(state, tc, res)
-
-        # ---- OBSERVE 事件 -----------------------------------------------
         self.bus.tool_result(
             tc.id, tc.name, res.ok, res.summary,
             data=self._trim_data(res.data),
@@ -1418,8 +1334,6 @@ class AgentCore:
             turn=state.turn,
         )
         self.bus.observe(tc.id, res.summary[:120], turn=state.turn)
-
-        # ---- update_todo 实时同步到前端 plan 卡片（复用现有 SSE 契约，零前端改动）----
         if res.ok and tc.name == "update_todo" and state.todos:
             todo_steps = [
                 {
@@ -1432,6 +1346,55 @@ class AgentCore:
             latest_note = state.progress_notes[-1] if state.progress_notes else ""
             self.bus.plan(todo_steps, latest_note, turn=state.turn)
 
+    async def _one_tool_call(self, state: TaskState, tc: ToolCall) -> ToolResult | None:
+        """处理单个工具调用：ACT 事件 → Policy → 执行 → OBSERVE 事件。"""
+        self.bus.act(f"调用 {tc.name}", tool=tc.name, turn=state.turn)
+        tool_obj = self.registry.get(tc.name)
+        self.bus.tool_call(tc.id, tc.name, tc.arguments, turn=state.turn,
+                           source=getattr(tool_obj, "source", None))
+        ctx = self._build_tool_ctx(state)
+        mid_violation = state.budget_violation()
+        if mid_violation is not None:
+            mid_kind = mid_violation[0]
+            self._apply_budget_extension(
+                state, mid_kind, self._budget_verdict(state, mid_kind), proactive=False
+            )
+        decision = self.policy.check(
+            tc.name, tc.arguments, state, ctx, parse_error=tc.parse_error,
+        )
+        if not decision.allow:
+            res = decision.result or ToolResult.failure(
+                tc.name, ErrorKind.INTERNAL_ERROR, "策略拒绝但未给出原因"
+            )
+            state.record_tool_call(
+                tc.id, tc.name, tc.arguments,
+                ok=False, summary=res.summary,
+                error_kind=(res.error or {}).get("kind", "policy_denied"),
+            )
+            self.bus.tool_result(
+                tc.id, tc.name, False, res.summary,
+                error=res.error, turn=state.turn,
+            )
+            log.info("策略拒绝 %s：%s", tc.name, decision.reason)
+            if decision.reason == "命中禁止修改路径":
+                state.block_current_step(f"被禁止修改的路径挡住：{res.summary[:160]}")
+            return res
+
+        hook_denied = await hooks.check_pre_tool_hooks(self._hooks, state, tc, self.bus)
+        if hook_denied is not None:
+            return hook_denied
+
+        if tc.name == "search_docs":
+            self.bus.rag_retrieve(
+                {"query": str(tc.arguments.get("query") or ""), "mode": "tool",
+                 "k": tc.arguments.get("k") or 0, "index": state.rag_index},
+                turn=state.turn,
+            )
+        t0 = time.time()
+        res = await execute(self.registry, tc.name, tc.arguments, ctx)
+        duration_ms = int((time.time() - t0) * 1000)
+        await hooks.apply_post_tool_hooks(self._hooks, state, tc, res)
+        self._commit_tool_result(state, tc, res, duration_ms, tool_obj=tool_obj)
         return res
 
     # ===================================================================== #
@@ -1494,8 +1457,8 @@ class AgentCore:
                     if leftover:
                         log.info("收尾时仍有 %d 个步骤未满足完成条件", len(leftover))
 
-                # 模型认为完成 且 证据充足 → 提前收敛
-                if entry["done"] and state.has_enough_evidence():
+                # 模型认为完成 且 证据充足 → 提前收敛（若期间收到用户插话则优先响应插话）
+                if entry["done"] and state.has_enough_evidence() and not self._steer_inbox.has_pending():
                     if gate == "fail":
                         await self._final_phase(
                             state, reason="verification_failed",
@@ -1825,6 +1788,8 @@ class AgentCore:
                 include_plan=include_plan,
                 include_reminder=include_reminder,
                 phase_hint=phase_hint,
+                prior_messages=self._prior_messages or None,
+                goal_after_prefix=self._goal_after_prefix,
             )
 
         # ---- 历史落盘（M1）：每轮构建消息前，把新追加的消息刷进存储 ------
@@ -1885,7 +1850,9 @@ class AgentCore:
             return msgs
 
         self._history = outcome.new_history
+        self._goal_after_prefix = 0
         self._last_prompt_tokens = 0
+        self._total_cached_tokens = 0
         # 压缩是历史日志里的一个事件：追加 marker，让持久化日志与内存演进对得上
         self._history_seq += 1
         await self._persist_marker(state, self._history_seq,
@@ -2008,23 +1975,48 @@ class AgentCore:
             )
             return "continue"
 
-        # ---- FINAL --------------------------------------------------
-        # ★ 完成验证闸门：模型说"完事了"不算数，先看最后一次执行过没过。
-        gate, detail = await self._verification_gate(state)
-        if gate == "reject":
-            self.bus.error("unverified_completion", detail, fatal=False, turn=turn)
+        # ---- FINAL：Stop Hooks 优先，再按 verification_mode 决定是否走启发式闸门 ----
+        vmode = getattr(self.config, "verification_mode", "auto")
+        hook_enforced_ok = False
+        if vmode not in ("heuristic", "off"):
+            hv, hd, houts = await hooks.run_stop_hooks_gate(
+                self._hooks, state, max_retries=getattr(self.config, "max_hook_stop_retries", 2),
+            )
+            if hv == "reject":
+                self.bus.error("hook_stop_rejected", hd, fatal=False, turn=turn)
+                self._history.append(Message.assistant(reply.content, reasoning=reply.reasoning))
+                self._history.append(Message.user(hd))
+                return "continue"
+            if hv == "fail":
+                answer = self._stamp_unverified(answer, hd)
+                state.finish(TaskStatus.ABORTED, answer, "hook_stop_failed")
+                self.bus.final_answer(answer, turn=turn)
+                self.bus.task_end("aborted", answer, "hook_stop_failed")
+                return "stop"
+            hook_enforced_ok = any(o.mode == "enforce" and o.ok for o in houts)
+
+        if vmode not in ("hooks", "off") and not (vmode == "auto" and hook_enforced_ok):
+            gate, detail = await self._verification_gate(state)
+            if gate == "reject":
+                self.bus.error("unverified_completion", detail, fatal=False, turn=turn)
+                self._history.append(Message.assistant(reply.content, reasoning=reply.reasoning))
+                self._history.append(Message.user(detail))
+                return "continue"
+            if gate == "fail":
+                answer = self._stamp_unverified(answer, detail)
+                state.finish(TaskStatus.ABORTED, answer, "verification_failed")
+                self.bus.final_answer(answer, turn=turn)
+                self.bus.task_end("aborted", answer, "verification_failed")
+                return "stop"
+
+        if self._steer_inbox.has_pending():
             self._history.append(Message.assistant(reply.content, reasoning=reply.reasoning))
-            self._history.append(Message.user(detail))
+            self._drain_steers(state)
             return "continue"
-        if gate == "fail":
-            answer = self._stamp_unverified(answer, detail)
-            state.finish(TaskStatus.ABORTED, answer, "verification_failed")
-            self.bus.final_answer(answer, turn=turn)
-            self.bus.task_end("aborted", answer, "verification_failed")
-            return "stop"
 
         answer = self._note_incomplete_steps(state, answer)
-        answer = await self._note_verification(state, answer, TaskStatus.DONE)
+        if vmode not in ("hooks", "off"):
+            answer = await self._note_verification(state, answer, TaskStatus.DONE)
         answer = self._note_rag_sources(state, answer)
         # M1：最终答复也进入历史（任务结束 → 持久化历史完整）
         self._history.append(Message.assistant(answer))
@@ -2147,10 +2139,20 @@ class AgentCore:
           没有它，用户只能看到 Agent 停下来又继续，不知道在等什么。
           有了它，模型的思维链会实时出现在日志区 —— 这是本项目最核心的体验。
         """
-        tools = self.registry.to_specs() if allow_tools else None
+        supports_tc_none = bool(getattr(self.adapter, "supports_tool_choice_none", False))
+        if allow_tools:
+            tools = self.registry.to_specs()
+            tc_kw: dict[str, Any] = {}
+        elif supports_tc_none and self.registry.names:
+            # 保留 tools 数组 + tool_choice="none"，避免 REFLECT/FINAL 击穿上游 KV Prompt Cache
+            tools = self.registry.to_specs()
+            tc_kw = {"tool_choice": "none"}
+        else:
+            tools = None
+            tc_kw = {}
 
         if not self.config.stream:
-            reply = await self.adapter.chat(msgs, tools)
+            reply = await self.adapter.chat(msgs, tools, **tc_kw)
             # 非流式没有"首 token"概念（一次性拿到完整回复）：
             # 用总耗时近似，语义上等于"用户等了这么久才看到东西"。
             self._record_llm_usage(reply, turn, first_token_ms=int(reply.duration_ms))
@@ -2180,7 +2182,7 @@ class AgentCore:
                 pass  # 正文由最终 reply 统一处理，避免碎片化
 
         reply = await self.adapter.chat_stream_collect(
-            msgs, tools, on_delta=on_delta
+            msgs, tools, on_delta=on_delta, **tc_kw
         )
 
         if think_buf:
@@ -2208,6 +2210,7 @@ class AgentCore:
         prompt = int(getattr(reply, "prompt_tokens", 0) or 0)
         completion = int(getattr(reply, "completion_tokens", 0) or 0)
         reasoning = int(getattr(reply, "reasoning_tokens", 0) or 0)
+        cached = int(getattr(reply, "cached_tokens", 0) or 0)
         if prompt <= 0 and completion <= 0:
             return
         state = self._state
@@ -2220,6 +2223,7 @@ class AgentCore:
             self._last_prompt_tokens = prompt
         state.completion_tokens += completion
         state.reasoning_tokens += reasoning
+        self._total_cached_tokens += cached
 
         self.bus.llm_usage(
             prompt, completion, reasoning,
@@ -2230,10 +2234,10 @@ class AgentCore:
             total_completion=state.completion_tokens,
             total_reasoning=state.reasoning_tokens,
             total_calls=state.llm_calls,
-            # 首 token 缺失（模型直接给 tool_calls、没有正文/思考）时用总耗时兜底，
-            # 不要写 0 —— 0 会被读成"瞬间响应"，是假数据。
             first_token_ms=int(first_token_ms) if first_token_ms is not None
             else int(getattr(reply, "duration_ms", 0) or 0),
+            cached_tokens=cached,
+            total_cached=self._total_cached_tokens,
         )
 
     def _fail_on_model_error(self, state: TaskState, exc: ModelError) -> None:

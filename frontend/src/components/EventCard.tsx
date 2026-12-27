@@ -153,6 +153,36 @@ function EventBody({
       return <ThinkingBlock text={text} parts={parts} live={isLast && !done} />;
     }
 
+    case "llm.usage": {
+      const pt = Number(d.prompt_tokens ?? 0);
+      const ct = Number(d.completion_tokens ?? 0);
+      const rt = Number(d.reasoning_tokens ?? 0);
+      const cached = Number(d.cached_tokens ?? 0);
+      const dur = Number(d.duration_ms ?? 0);
+      const ttft = Number(d.first_token_ms ?? 0);
+      const hitPct = cached > 0 && pt > 0 ? Math.min(100, Math.round((cached / pt) * 100)) : 0;
+      return (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-slate-400">
+          <span>
+            入 <strong className="text-slate-200">{pt.toLocaleString()}</strong> / 出{" "}
+            <strong className="text-slate-200">{ct.toLocaleString()}</strong>
+          </span>
+          {cached > 0 && (
+            <span className="rounded bg-tone-cyan/15 px-1.5 py-px text-[10.5px] text-tone-cyan">
+              ⚡ KV 缓存 {cached.toLocaleString()}（{hitPct}%）
+            </span>
+          )}
+          {rt > 0 && <span className="text-slate-500">思考 {rt.toLocaleString()}</span>}
+          {dur > 0 && (
+            <span className="text-slate-500">
+              {(dur / 1000).toFixed(2)}s{ttft > 0 ? ` · 首字 ${(ttft / 1000).toFixed(2)}s` : ""}
+            </span>
+          )}
+          {d.model ? <span className="ml-auto text-[10px] text-slate-600">{String(d.model)}</span> : null}
+        </div>
+      );
+    }
+
     case "act":
       return (
         <div className="flex flex-wrap items-baseline gap-2 text-[12.5px]">
@@ -469,6 +499,36 @@ function EventBody({
         <p className="text-[12px] text-tone-red">
           用户未在超时时间内回答（{String(d.question ?? "").slice(0, 60)}）
         </p>
+      );
+    }
+
+    case "user.steer": {
+      const status = String(d.status ?? "applied");
+      const queued = status === "queued";
+      const pending = Number(d.pending_count ?? 0);
+      return (
+        <div className="space-y-1.5 text-[12px]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span
+              className={[
+                "rounded px-1.5 py-px text-[10.5px] font-medium",
+                queued
+                  ? "bg-tone-amber/15 text-tone-amber"
+                  : "bg-tone-blue/15 text-tone-blue",
+              ].join(" ")}
+            >
+              {queued ? "已入队 · 本步结束后注入" : "已注入模型上下文"}
+            </span>
+            {queued && pending > 1 && (
+              <span className="font-mono text-[10px] text-slate-500">
+                队列中共 {pending} 条
+              </span>
+            )}
+          </div>
+          <p className="selectable whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-slate-200">
+            {String(d.text ?? "")}
+          </p>
+        </div>
       );
     }
 

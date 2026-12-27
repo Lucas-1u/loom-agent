@@ -388,17 +388,22 @@ def spawn_with_token(
     #   改成 PeekNamedPipe 非阻塞偷看 + 分段 WaitForSingleObject。
     limit_ms = int(timeout_ms) if timeout_ms and int(timeout_ms) > 0 else WAIT_TIMEOUT_MS
     deadline = time.monotonic() + limit_ms / 1000.0
-    chunks: list[bytes] = []
+    # 持续排空管道防 Win32 匿名管道缓冲区写满死锁：保留首部 + 滚动尾部，中间丢弃
+    head_cap = MAX_OUTPUT_CHARS
+    tail_cap = MAX_OUTPUT_CHARS
+    head_chunks: list[bytes] = []
+    head_len = 0
+    tail_buf = bytearray()
     total = 0
     pipe_open = True
     stop_reason = ""
 
     def drain() -> None:
-        """取走管道里当前可读的数据；写端关闭后不再尝试。"""
-        nonlocal pipe_open, total
+        """取走管道里当前可读的全部数据；超限部分持续排空丢弃，绝不阻塞子进程写端。"""
+        nonlocal pipe_open, total, head_len
         if not pipe_open:
             return
-        while total <= MAX_OUTPUT_CHARS * 2:
+        while True:
             try:
                 avail = win32pipe.PeekNamedPipe(out_r, 0)[1]
             except Exception:  # noqa: BLE001 - ERROR_BROKEN_PIPE：写端已全关
@@ -413,8 +418,20 @@ def spawn_with_token(
                 return
             if not data:
                 return
-            chunks.append(data)
             total += len(data)
+            if head_len < head_cap:
+                need = head_cap - head_len
+                head_chunks.append(data[:need])
+                head_len += min(len(data), need)
+                rest = data[need:]
+                if rest:
+                    tail_buf.extend(rest)
+                    if len(tail_buf) > tail_cap:
+                        del tail_buf[:-tail_cap]
+            else:
+                tail_buf.extend(data)
+                if len(tail_buf) > tail_cap:
+                    del tail_buf[:-tail_cap]
 
     try:
         while True:
@@ -447,12 +464,20 @@ def spawn_with_token(
     win32api.CloseHandle(h_thread)
     win32api.CloseHandle(h_process)
 
-    raw = b"".join(chunks)
+    if total <= head_cap + len(tail_buf):
+        raw = b"".join(head_chunks) + bytes(tail_buf)
+    else:
+        omitted = total - head_len - len(tail_buf)
+        raw = (
+            b"".join(head_chunks)
+            + f"\n…（ACL 管道输出过长，已省略中间 {omitted} 字节）…\n".encode("utf-8")
+            + bytes(tail_buf)
+        )
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         text = raw.decode("gbk", errors="replace")
-    return exit_code, text[:MAX_OUTPUT_CHARS], stop_reason
+    return exit_code, text, stop_reason
 
 
 def close_token(token) -> None:
@@ -653,7 +678,7 @@ class AclSandbox:
         try:
             self.temp_root = ""
             self.temp_sid = None
-            if self.mode != FULL_ACCESS:
+            if self.mode not in (FULL_ACCESS, DESKTOP):
                 # 父进程（正常权限）建私有目录；受限子进程只能写这里
                 tag = uuid.uuid4().hex[:12]
                 self.temp_root = str(_runtime_dir() / _TEMP_DIRNAME / tag)

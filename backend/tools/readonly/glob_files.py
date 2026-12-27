@@ -10,6 +10,7 @@ glob_files —— 按通配符在工作区内递归查找文件路径（Agentic 
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import os
 from typing import Any
@@ -132,36 +133,40 @@ class GlobFilesTool(Tool):
             matches: list[str] = []
             truncated = False
 
-            for dirpath, dirnames, filenames in os.walk(rp.absolute, followlinks=False):
-                sub_rel = os.path.relpath(dirpath, rp.absolute).replace("\\", "/")
-                sub_rel = "" if sub_rel == "." else sub_rel
+            def _walk_glob() -> None:
+                nonlocal truncated
+                for dirpath, dirnames, filenames in os.walk(rp.absolute, followlinks=False):
+                    sub_rel = os.path.relpath(dirpath, rp.absolute).replace("\\", "/")
+                    sub_rel = "" if sub_rel == "." else sub_rel
 
-                kept: list[str] = []
-                for d in sorted(dirnames):
-                    if not show_hidden and d.startswith("."):
-                        continue
-                    if d.lower() in ignored_dirs:
-                        continue
-                    d_ws_rel = "/".join(p for p in (base_rel, sub_rel, d) if p)
-                    if ignore_pats and is_ignored_rel(d_ws_rel, ignore_pats, is_dir=True):
-                        continue
-                    kept.append(d)
-                dirnames[:] = kept
+                    kept: list[str] = []
+                    for d in sorted(dirnames):
+                        if not show_hidden and d.startswith("."):
+                            continue
+                        if d.lower() in ignored_dirs:
+                            continue
+                        d_ws_rel = "/".join(p for p in (base_rel, sub_rel, d) if p)
+                        if ignore_pats and is_ignored_rel(d_ws_rel, ignore_pats, is_dir=True):
+                            continue
+                        kept.append(d)
+                    dirnames[:] = kept
 
-                for name in sorted(filenames):
-                    if not show_hidden and name.startswith("."):
-                        continue
-                    f_sub_rel = f"{sub_rel}/{name}" if sub_rel else name
-                    f_ws_rel = "/".join(p for p in (base_rel, f_sub_rel) if p)
-                    if ignore_pats and is_ignored_rel(f_ws_rel, ignore_pats, is_dir=False):
-                        continue
-                    if _match_glob(f_sub_rel, pattern) or _match_glob(f_ws_rel, pattern):
-                        if len(matches) >= max_results:
-                            truncated = True
-                            break
-                        matches.append(f_ws_rel)
-                if truncated:
-                    break
+                    for name in sorted(filenames):
+                        if not show_hidden and name.startswith("."):
+                            continue
+                        f_sub_rel = f"{sub_rel}/{name}" if sub_rel else name
+                        f_ws_rel = "/".join(p for p in (base_rel, f_sub_rel) if p)
+                        if ignore_pats and is_ignored_rel(f_ws_rel, ignore_pats, is_dir=False):
+                            continue
+                        if _match_glob(f_sub_rel, pattern) or _match_glob(f_ws_rel, pattern):
+                            if len(matches) >= max_results:
+                                truncated = True
+                                break
+                            matches.append(f_ws_rel)
+                    if truncated:
+                        break
+
+            await asyncio.to_thread(_walk_glob)
 
             scope = base_rel or "."
             summary = f"在 {scope} 下匹配「{pattern}」找到 {len(matches)} 个文件"

@@ -229,6 +229,16 @@ ok(/answers/.test(apiSrc) && /ask_id/.test(apiSrc), "提交走 { ask_id, answers
 ok(/\bpending\b/.test(eventCardSrc) && /<UserInputCard data=\{d\}/.test(eventCardSrc),
    "★ 超时 pending 的 expired 事件也长出可操作卡片（不是只说一句「仍可回答」）");
 
+console.log("\n[10] user.steer（Wave 2 运行中插话纠偏）");
+ok(EVENT_TYPES.includes("user.steer"), "★ user.steer 在前端 EVENT_TYPES 清单里");
+const stQueued = resolveStyle({ type: "user.steer", data: { steer_id: "st_1", text: "改方向", status: "queued" } });
+const stApplied = resolveStyle({ type: "user.steer", data: { steer_id: "st_1", text: "改方向", status: "applied" } });
+ok(stQueued.label === "插话排队" && stQueued.tone === "amber", `queued 样式正确（${stQueued.label}/${stQueued.tone}）`);
+ok(stApplied.label === "插话已生效" && stApplied.tone === "blue", `applied 样式正确（${stApplied.label}/${stApplied.tone}）`);
+ok(eventCardSrc.includes('case "user.steer"'), "★ EventCard 具备 user.steer 专属渲染分支");
+ok(eventCardSrc.includes('case "llm.usage"') && eventCardSrc.includes("cached_tokens"),
+   "★ EventCard 具备 llm.usage 与 KV 缓存命中渲染分支");
+
 console.log(`\n${"=".repeat(52)}`);
 console.log(`结果：${pass}/${pass + fail} 通过`);
 if (fail) {

@@ -193,10 +193,10 @@ async def amain(args: argparse.Namespace) -> int:
         prefs_path=Path(db_path).parent / "llm_prefs.json",
     )
     agent_cfg = AgentConfig.from_budget_config(cfg.budgets, rag_auto=cfg.rag.auto_prefetch)
-    # ★ Checkpoint 策略必须挂到 AgentConfig 上：TaskRuntime 读的是 config.checkpoint，
-    #   以前没人赋值 → 服务端 checkpoint 从未落盘，恢复也就无从谈起。
+    # ★ Spill / Checkpoint / Skill 策略必须挂到 AgentConfig 上：TaskRuntime 与 core.run
+    #   直接从 config 读取，漏挂会导致对应能力在服务端全程静音。
+    agent_cfg.spill = cfg.spill
     agent_cfg.checkpoint = cfg.checkpoint
-    # ★ Skill 技能配置同理：core.run 里按工作区扫描技能库，配置不挂上去就永远为空。
     agent_cfg.skills = cfg.skills
 
     # 启动时汇总**跨项目层**技能（用户级 / 自定义），供 /api/health 诊断用。
@@ -292,10 +292,11 @@ async def amain(args: argparse.Namespace) -> int:
     registry.register(make_spawn(spawner), group="subagent")
     registry.register(make_spawn_parallel(spawner), group="subagent")
 
-    # ★ 步骤 7：read-only 会话模式的工具子集。
-    #   用 readonly_view() 派生（复用同一批工具实例），不是重新 build —
-    #   避免 MCP 工具被注册两遍、状态漂移。
-    readonly_registry = registry.readonly_view()
+    # ★ 步骤 7：read-only 会话模式的工具子集（剔除桌面工具，桌面能力仅在 desktop 模式开放）。
+    #   用 readonly_view() 派生（复用同一批工具实例），避免 MCP 工具重复注册、状态漂移。
+    _ro_raw = registry.readonly_view()
+    _ro_desktop = [n for n in _ro_raw.names if "desktop" in n]
+    readonly_registry = _ro_raw.without(*_ro_desktop) if _ro_desktop else _ro_raw
 
     # ★ desktop 模式接入：剔除所有桌面工具（名字含 "desktop"）的注册表。
     #   覆盖两类：MCP 的 mcp__agent_desktop__desktop_*（67 个）和原生

@@ -89,6 +89,12 @@ class EventType(str, Enum):
     USER_INPUT_RESPONSE = "user_input.response"  # 用户已回答（late=true 表示超时后才答的）
     USER_INPUT_EXPIRED = "user_input.expired"    # 前台等待超时（pending=true 时问题**仍可回答**）
 
+    # ---- 运行中插话纠偏（Mid-Run Steering · Wave 2）--------------------------
+    # ★ 与 ask_user 的区别：ask_user 是 Agent 主动提问挂起，user.steer 是用户主动
+    #   在任务执行中途发来纠偏指令（不中断、不丢上下文、不破坏 KV Cache 前缀）。
+    #   status="queued" 表示已入队等待当前步结束；status="applied" 表示已注入上下文。
+    USER_STEER = "user.steer"
+
     # ---- 权限模式（步骤 6）--------------------------------------------------
     # ★ 模式是**环境配置**，不是 Policy 关卡（见 docs/22 §4.2）。
     #   它决定：Docker 挂载方式（:ro / :rw）、哪些工具注册、ACL 令牌配置。
@@ -349,9 +355,10 @@ class EventBus:
                   *, model: str = "", duration_ms: int = 0, turn: int = 0,
                   total_prompt: int = 0, total_completion: int = 0,
                   total_reasoning: int = 0, total_calls: int = 0,
-                  first_token_ms: int = 0) -> Event:
+                  first_token_ms: int = 0,
+                  cached_tokens: int = 0, total_cached: int = 0) -> Event:
         """
-        一次模型调用的 token 用量（对比表 #4）。
+        一次模型调用的 token 用量（对比表 #4；附带可选 KV Cache 命中统计）。
 
         ★ 为什么单独发一条事件，而不是塞进 ACT：
           投影表是"从事件流重建"的，token 必须能落到事件里才有得算。
@@ -360,24 +367,22 @@ class EventBus:
           看单次能判断"这次上下文多大"，看累计才是"这个任务烧了多少"。
           前端拿 total 直接覆盖即可，不用自己累加（少一处算错的机会）。
         """
-        return self.emit(
-            Event.make(
-                EventType.LLM_USAGE,
-                {
-                    "prompt_tokens": int(prompt_tokens),
-                    "completion_tokens": int(completion_tokens),
-                    "reasoning_tokens": int(reasoning_tokens),
-                    "model": model,
-                    "duration_ms": int(duration_ms),
-                    "first_token_ms": int(first_token_ms),
-                    "total_prompt_tokens": int(total_prompt),
-                    "total_completion_tokens": int(total_completion),
-                    "total_reasoning_tokens": int(total_reasoning),
-                    "total_calls": int(total_calls),
-                },
-                turn=turn,
-            )
-        )
+        payload: dict[str, Any] = {
+            "prompt_tokens": int(prompt_tokens),
+            "completion_tokens": int(completion_tokens),
+            "reasoning_tokens": int(reasoning_tokens),
+            "model": model,
+            "duration_ms": int(duration_ms),
+            "first_token_ms": int(first_token_ms),
+            "total_prompt_tokens": int(total_prompt),
+            "total_completion_tokens": int(total_completion),
+            "total_reasoning_tokens": int(total_reasoning),
+            "total_calls": int(total_calls),
+        }
+        if cached_tokens > 0 or total_cached > 0:
+            payload["cached_tokens"] = int(cached_tokens)
+            payload["total_cached_tokens"] = int(total_cached)
+        return self.emit(Event.make(EventType.LLM_USAGE, payload, turn=turn))
 
     def act(self, intent: str, tool: str = "", turn: int = 0) -> Event:
         return self.emit(Event.make(EventType.ACT, {"intent": intent, "tool": tool}, turn=turn))
@@ -475,6 +480,29 @@ class EventBus:
             Event.make(
                 EventType.BUDGET_EXCEEDED,
                 {"kind": kind, "limit": limit, "used": used},
+                turn=turn,
+            )
+        )
+
+    def user_steer(
+        self,
+        steer_id: str,
+        text: str,
+        *,
+        status: str = "applied",
+        pending_count: int = 0,
+        turn: int = 0,
+    ) -> Event:
+        """用户运行中插话纠偏事件（status: queued | applied）。"""
+        return self.emit(
+            Event.make(
+                EventType.USER_STEER,
+                {
+                    "steer_id": steer_id,
+                    "text": text,
+                    "status": status,
+                    "pending_count": int(pending_count),
+                },
                 turn=turn,
             )
         )

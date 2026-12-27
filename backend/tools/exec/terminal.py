@@ -35,8 +35,8 @@ class TerminalTool(Tool):
     name = "terminal"
     description = (
         "在本机终端里执行一条命令（Windows：PowerShell / CMD / Git Bash），返回 stdout、stderr 与退出码。"
-        "适合跑测试、构建、git、查看本机环境；命令在**宿主机**上执行，不是沙箱。"
-        "默认每条命令都需要用户批准；只读白名单里的命令（如 git status、dir）可直接执行。"
+        "适合跑测试、构建、git、查看本机环境；命令在**宿主机**上执行，不是 Docker 沙箱。"
+        "调用后会直接执行（无人工审批弹窗），发起高风险命令前请先自行确认必要性与影响范围。"
         "工作目录限定在当前任务的工作区；超时（默认 60s，最多 300s）后会终止整棵进程树。"
     )
     parameters = {
@@ -182,8 +182,17 @@ class TerminalTool(Tool):
                 "redacted": result.redacted,
                 "acl_mode": result.extra.get("acl_mode"),
             }
+            if result.spawn_error:
+                data["spawn_error"] = result.spawn_error
             head = (result.stdout.strip().splitlines() or [""])[0][:160]
 
+            if result.spawn_error:
+                return ToolResult.failure(
+                    self.name, ErrorKind.EXECUTION_ERROR,
+                    result.spawn_error,
+                    data=data, duration_ms=result.duration_ms,
+                    hint="请根据启动错误提示调整 shell / ACL 模式配置，不要原样重试。",
+                )
             if result.cancelled:
                 return ToolResult.failure(
                     self.name, ErrorKind.EXECUTION_ERROR, "命令已随任务取消被终止",

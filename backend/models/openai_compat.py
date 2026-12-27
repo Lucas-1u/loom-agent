@@ -95,6 +95,32 @@ def _to_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _extract_cached_tokens(usage: Any) -> int:
+    """从各主流 OpenAI 兼容响应的 usage 中尽力提取 KV Prompt Cache 命中 token 数。"""
+    if usage is None:
+        return 0
+    # 1. OpenAI / 百炼 / Magpie 标准字段：prompt_tokens_details.cached_tokens
+    details = getattr(usage, "prompt_tokens_details", None)
+    if details is not None:
+        val = details.get("cached_tokens") if isinstance(details, dict) else getattr(details, "cached_tokens", None)
+        if val is not None:
+            return _to_int(val)
+    # 2. DeepSeek（prompt_cache_hit_tokens）/ Anthropic 兼容（cache_read_input_tokens）
+    for attr in ("prompt_cache_hit_tokens", "cache_read_input_tokens", "cached_tokens"):
+        val = getattr(usage, attr, None)
+        if val is not None:
+            return _to_int(val)
+    extra = getattr(usage, "model_extra", None)
+    if isinstance(extra, dict):
+        pdet = extra.get("prompt_tokens_details")
+        if isinstance(pdet, dict) and pdet.get("cached_tokens") is not None:
+            return _to_int(pdet.get("cached_tokens"))
+        for key in ("prompt_cache_hit_tokens", "cache_read_input_tokens", "cached_tokens"):
+            if extra.get(key) is not None:
+                return _to_int(extra.get(key))
+    return 0
+
+
 # --------------------------------------------------------------------------- #
 # 适配器
 # --------------------------------------------------------------------------- #
@@ -109,6 +135,9 @@ class OpenAICompatAdapter(ModelAdapter):
     或从配置直接造：
         OpenAICompatAdapter.from_config(model_cfg)
     """
+
+    # 允许 AgentCore 在禁工具阶段保留 tools 数组并传 tool_choice="none" 以保护 KV Cache 前缀
+    supports_tool_choice_none: bool = True
 
     def __init__(
         self,
@@ -134,8 +163,9 @@ class OpenAICompatAdapter(ModelAdapter):
         self.models: list[str] = [m for m in (models or []) if m] or [model]
         self.model = self.models[0]
         self._dead_models: set[str] = set()
-        # 记忆当前端点是否不支持 stream_options.include_usage，避免每轮白撞 400
+        # 记忆当前端点是否不支持 stream_options.include_usage 或 tool_choice="none"，避免反复 400
         self._stream_options_unsupported: bool = False
+        self._tool_choice_none_unsupported: bool = False
         self.base_url = base_url
         self._temperature = temperature
         self._timeout_s = timeout_s
@@ -227,6 +257,7 @@ class OpenAICompatAdapter(ModelAdapter):
         max_tokens: int | None,
         *,
         stream: bool = False,
+        tool_choice: str | None = None,
     ) -> dict[str, Any]:
         """构造一次请求的 payload（把 model 单独拎出来，方便轮换）。"""
         payload: dict[str, Any] = {
@@ -239,8 +270,11 @@ class OpenAICompatAdapter(ModelAdapter):
             if not self._stream_options_unsupported:
                 payload["stream_options"] = {"include_usage": True}
         if tools:
-            payload["tools"] = [t.to_dict() for t in tools]
-            payload["tool_choice"] = "auto"
+            if tool_choice == "none" and self._tool_choice_none_unsupported:
+                pass  # 已知不支持 tool_choice="none" 的端点退回省掉 tools
+            else:
+                payload["tools"] = [t.to_dict() for t in tools]
+                payload["tool_choice"] = tool_choice or "auto"
         if max_tokens:
             payload["max_tokens"] = max_tokens
         return payload
@@ -255,11 +289,14 @@ class OpenAICompatAdapter(ModelAdapter):
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        tool_choice: str | None = None,
     ) -> ModelReply:
         t0 = time.time()
         last_err: ModelError | None = None
         for model in self._candidates():
-            payload = self._build_payload(model, messages, tools, temperature, max_tokens)
+            payload = self._build_payload(
+                model, messages, tools, temperature, max_tokens, tool_choice=tool_choice
+            )
             try:
                 resp = await self._create_with_fallback(payload)
             except Exception as exc:  # noqa: BLE001
@@ -321,7 +358,23 @@ class OpenAICompatAdapter(ModelAdapter):
             if is_rotate:
                 raise first
 
+            # 若端点拒绝 tool_choice="none"，必须同时剥掉 tools（绝不能留着 tools 放开调用）
+            if payload.get("tool_choice") == "none":
+                stripped_none = dict(payload)
+                stripped_none.pop("tool_choice", None)
+                stripped_none.pop("tools", None)
+                try:
+                    resp = await self._client.chat.completions.create(**stripped_none)
+                    self._tool_choice_none_unsupported = True
+                    log.warning("[%s] 端点不支持 tool_choice='none'，已降级为省掉 tools：%s",
+                                self.name, text[:200])
+                    return resp
+                except Exception:  # noqa: BLE001
+                    pass
+
             stripped = dict(payload)
+            if payload.get("tool_choice") == "none":
+                stripped.pop("tools", None)
             for key in ("stream_options", "response_format", "max_tokens", "temperature", "tool_choice"):
                 stripped.pop(key, None)
 
@@ -364,6 +417,7 @@ class OpenAICompatAdapter(ModelAdapter):
                 details = getattr(usage, "completion_tokens_details", None)
                 rt = getattr(details, "reasoning_tokens", 0) if details else 0
             reply.reasoning_tokens = _to_int(rt)
+            reply.cached_tokens = _extract_cached_tokens(usage)
 
         return reply
 
@@ -430,6 +484,7 @@ class OpenAICompatAdapter(ModelAdapter):
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        tool_choice: str | None = None,
     ) -> AsyncIterator[StreamDelta]:
         """
         流式：把 reasoning / content 的增量实时吐出来，tool_calls 按 index 拼接。
@@ -464,7 +519,10 @@ class OpenAICompatAdapter(ModelAdapter):
 
             # ---- 建流（含 400 降级 + 模型轮换 + 可重试错误重连）----
             for model in self._candidates():
-                payload = self._build_payload(model, messages, tools, temperature, max_tokens, stream=True)
+                payload = self._build_payload(
+                    model, messages, tools, temperature, max_tokens,
+                    stream=True, tool_choice=tool_choice,
+                )
                 try:
                     stream = await self._create_with_fallback(payload)
                     break
@@ -504,6 +562,7 @@ class OpenAICompatAdapter(ModelAdapter):
                             "prompt": _to_int(getattr(_u, "prompt_tokens", 0)),
                             "completion": _to_int(getattr(_u, "completion_tokens", 0)),
                             "reasoning": _to_int(_rt),
+                            "cached": _extract_cached_tokens(_u),
                         })
 
                     if not getattr(chunk, "choices", None):

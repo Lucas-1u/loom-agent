@@ -44,6 +44,7 @@ export const EVENT_TYPES = [
   "user_input.request",
   "user_input.response",
   "user_input.expired",
+  "user.steer",
   "permission.mode",
   "reflect",
   "final_answer",
@@ -274,6 +275,14 @@ export interface UserInputResponseData {
   late: boolean;
   /** 渲染好的纯文本（兼容旧渲染） */
   answer?: string;
+}
+
+/** `user.steer` 载荷（Wave 2 运行中插话纠偏） */
+export interface UserSteerData {
+  steer_id: string;
+  text: string;
+  status: "queued" | "applied";
+  pending_count?: number;
 }
 
 /**

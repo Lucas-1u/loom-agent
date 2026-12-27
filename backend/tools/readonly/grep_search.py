@@ -13,6 +13,7 @@ grep_search —— 在工作区文本文件内做精确文本/正则行搜索（
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import os
 import re
@@ -211,9 +212,11 @@ class GrepSearchTool(Tool):
                     files_matched.add(ws_rel)
 
             base_rel = normalize_rel_prefix(rp.relative)
-            if os.path.isfile(rp.absolute):
-                _scan_file(rp.absolute, base_rel or os.path.basename(rp.absolute))
-            else:
+
+            def _walk_all() -> None:
+                if os.path.isfile(rp.absolute):
+                    _scan_file(rp.absolute, base_rel or os.path.basename(rp.absolute))
+                    return
                 for dirpath, dirnames, filenames in os.walk(rp.absolute, followlinks=False):
                     sub_rel = os.path.relpath(dirpath, rp.absolute).replace("\\", "/")
                     sub_rel = "" if sub_rel == "." else sub_rel
@@ -239,6 +242,8 @@ class GrepSearchTool(Tool):
                             break
                     if truncated:
                         break
+
+            await asyncio.to_thread(_walk_all)
 
             scope = base_rel or "."
             summary = (

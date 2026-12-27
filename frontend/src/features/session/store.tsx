@@ -402,19 +402,36 @@ export function taskFromEvents(task: Task, events: EventEnvelope[]): Task {
   return cur;
 }
 
-/** 从事件派生一条 assistant 消息（final_answer 落一条就够，不逐条转） */
-function assistantMessageFrom(ev: EventEnvelope, sessionId: string): Message | null {
-  if (ev.type !== "final_answer") return null;
-  const text = String((ev.data as { text?: string }).text ?? "").trim();
-  if (!text) return null;
-  return {
-    message_id: `m_${ev.task_id}_final`,
-    session_id: sessionId,
-    task_id: ev.task_id,
-    role: "assistant",
-    content: text,
-    created_at: ev.ts,
-  };
+/** 从事件派生一条聊天消息（final_answer → assistant；user.steer → user 插话气泡） */
+function chatMessageFrom(ev: EventEnvelope, sessionId: string): Message | null {
+  if (ev.type === "final_answer") {
+    const text = String((ev.data as { text?: string }).text ?? "").trim();
+    if (!text) return null;
+    return {
+      message_id: `m_${ev.task_id}_final`,
+      session_id: sessionId,
+      task_id: ev.task_id,
+      role: "assistant",
+      content: text,
+      created_at: ev.ts,
+    };
+  }
+  if (ev.type === "user.steer") {
+    const d = ev.data as { steer_id?: string; text?: string };
+    const text = String(d.text ?? "").trim();
+    if (!text) return null;
+    const sid = String(d.steer_id || ev.seq);
+    return {
+      message_id: `m_${ev.task_id}_steer_${sid}`,
+      session_id: sessionId,
+      task_id: ev.task_id,
+      role: "user",
+      kind: "steer",
+      content: text,
+      created_at: ev.ts,
+    };
+  }
+  return null;
 }
 
 /** 会话活动时间推进（用于侧栏排序与分组排序） */
@@ -619,8 +636,8 @@ export function reducer(state: LoomStore, action: LoomAction): LoomStore {
         sessions: touchSession(state.sessions, task.session_id, ev.ts),
       };
 
-      // final_answer → 落一条 assistant 消息
-      const msg = assistantMessageFrom(ev, task.session_id);
+      // final_answer / user.steer → 落聊天消息（按 message_id 幂等去重）
+      const msg = chatMessageFrom(ev, task.session_id);
       if (msg) {
         const list = next.messages[task.session_id] ?? [];
         if (!list.some((m) => m.message_id === msg.message_id)) {
@@ -900,6 +917,7 @@ export interface TokenUsage {
   prompt: number;
   completion: number;
   reasoning: number;
+  cached: number;
   calls: number;
 }
 
@@ -916,6 +934,7 @@ export function useActiveUsage(): TokenUsage | null {
         prompt: n("total_prompt_tokens") || n("prompt_tokens"),
         completion: n("total_completion_tokens") || n("completion_tokens"),
         reasoning: n("total_reasoning_tokens") || n("reasoning_tokens"),
+        cached: n("total_cached_tokens") || n("cached_tokens"),
         calls: n("total_calls") || 1,
       };
     }

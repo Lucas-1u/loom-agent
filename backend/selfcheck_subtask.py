@@ -218,7 +218,7 @@ async def suite_spawn(tmp: Path) -> None:
     check(child_row and child_row["parent_task_id"] == root_id,
           f"★ 库里能查到子任务且指向父（{child_row and child_row['parent_task_id']}）")
     check(child_row and child_row["status"] == "done", "子任务终态已落库")
-    check(res.engine == "graph", f"★ 子任务继承默认引擎 graph（{res.engine}）")
+    check(res.engine == "loop", f"★ 子任务继承默认瘦内核引擎 loop（{res.engine}）")
 
     # legacy 引擎继承
     res_l = await _spawn_direct(spawner, goal="读 README 并汇报", parent_id=root_id,
@@ -551,11 +551,143 @@ async def suite_p0_2_2(tmp: Path) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# [W3] Wave 3 · 子代理只读隔离 / 配额收窄 / 用量汇总
+# --------------------------------------------------------------------------- #
+async def suite_wave3_isolation_and_quota(tmp: Path) -> None:
+    print("\n[W3] 子代理只读探索隔离 / 严格配额上限 / 用量汇总")
+    from backend.agent.state import RiskLevel
+    from backend.models.adapter import ModelAdapter
+    from backend.tools.base import Tool, ToolContext, ToolResult
+
+    class _DeskDummy(Tool):
+        name = "desktop_snapshot"
+        description = "dummy desktop read"
+        risk = RiskLevel.READ
+        parameters = {"type": "object", "properties": {}}
+
+        async def run(self, args: dict, ctx: ToolContext) -> ToolResult:
+            return ToolResult.success(self.name, "ok")
+
+    ws = tmp / "ws_w3"
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "note.txt").write_text("hello wave3\n", encoding="utf-8")
+
+    db = tmp / "w3.db"
+    store = TaskStore(str(db))
+    await store.init()
+    await store.upsert_session({"session_id": "s_w3", "title": "w3", "workspace": str(ws)})
+    root_id = "task_root_w3"
+    await store.create_task({
+        "task_id": root_id, "session_id": "s_w3", "goal": "父任务",
+        "status": "running", "workspace": str(ws),
+    })
+
+    captured_tools: list[list[str]] = []
+
+    class _UsageAdapter(FakeAdapter):
+        name = "usage-fake"
+        model = "usage-m1"
+
+        def __init__(self, replies: list[ModelReply]) -> None:
+            super().__init__(replies)
+
+        async def chat(self, messages, tools=None, **kw):
+            captured_tools.append(sorted(t.name for t in (tools or [])))
+            return await super().chat(messages, tools=tools, **kw)
+
+    reg_rw = build_default_registry(include_mutating=True, skills=False)
+    reg_rw.register(_DeskDummy(), group="mcp")
+    sp_ro = SubtaskSpawner(
+        store=store,
+        adapter=_UsageAdapter([
+            ModelReply(content="只读调研完毕", prompt_tokens=1000, completion_tokens=120, cached_tokens=750),
+        ]),
+        registry=reg_rw,
+        config=AgentConfig(use_plan_phase=False, use_reflect_phase=False, min_evidence=0, fast_path=False),
+        child_max_turns=6,
+        child_max_tool_calls=8,
+        max_children=6,
+    )
+    res_ro = await sp_ro.spawn(
+        goal="只读调研 note.txt",
+        parent_task_id=root_id,
+        workspace=str(ws),
+        session_mode="workspace-write",
+        registry=reg_rw,
+        read_only=True,
+    )
+    seen = captured_tools[-1] if captured_tools else []
+    check(
+        res_ro.ok
+        and res_ro.session_mode == "read-only"
+        and "write_file" not in seen
+        and "edit_file" not in seen
+        and "desktop_snapshot" not in seen
+        and "read_file" in seen
+        and res_ro.usage.get("prompt_tokens") == 1000
+        and res_ro.usage.get("cached_tokens") == 750,
+        f"★★ read_only=True 强制收窄为只读无桌面视图并汇总 usage（mode={res_ro.session_mode}, usage={res_ro.usage}）",
+    )
+
+    # 2. 显式配额收窄（max_turns=1 真正生效，且请求 999 不可越过上限）
+    loop_adapter = _UsageAdapter([
+        ModelReply(tool_calls=[ToolCall(id="c1", name="read_file", arguments={"path": "note.txt"}, arguments_raw="{}")],
+                   prompt_tokens=200, completion_tokens=20, cached_tokens=100),
+        ModelReply(tool_calls=[ToolCall(id="c2", name="read_file", arguments={"path": "note.txt"}, arguments_raw="{}")],
+                   prompt_tokens=200, completion_tokens=20, cached_tokens=100),
+    ])
+    sp_cap = SubtaskSpawner(
+        store=store,
+        adapter=loop_adapter,
+        registry=reg_rw,
+        config=AgentConfig(use_plan_phase=False, use_reflect_phase=False, min_evidence=0, fast_path=False),
+        child_max_turns=6,
+        child_max_tool_calls=8,
+        max_children=6,
+    )
+    res_cap = await sp_cap.spawn(
+        goal="限额测试", parent_task_id=root_id, workspace=str(ws),
+        read_only=True, max_turns=1, max_tool_calls=1,
+    )
+    check(
+        res_cap.status == "aborted" and res_cap.end_reason == "budget_turns" and res_cap.turn == 1,
+        f"★★ 显式 max_turns=1 作为硬上限生效（{res_cap.status}/{res_cap.end_reason}, turn={res_cap.turn}）",
+    )
+
+    # 3. spawn_parallel 聚合 total_usage（含 cached_tokens）
+    par_adapter = _UsageAdapter([
+        ModelReply(content="子任务A完成", prompt_tokens=500, completion_tokens=50, cached_tokens=300),
+        ModelReply(content="子任务B完成", prompt_tokens=500, completion_tokens=50, cached_tokens=300),
+    ])
+    sp_par = SubtaskSpawner(
+        store=store,
+        adapter=par_adapter,
+        registry=reg_rw,
+        config=AgentConfig(use_plan_phase=False, use_reflect_phase=False, min_evidence=0, fast_path=False),
+        max_children=10,
+    )
+    res_par = await sp_par.spawn_parallel(
+        goals=["调研 A", "调研 B"],
+        parent_task_id=root_id,
+        workspace=str(ws),
+        read_only=True,
+        max_turns=999,  # 尝试扩权会被夹在 child_max_turns 内
+    )
+    check(
+        res_par.ok
+        and res_par.total_usage.get("prompt_tokens") == 1000
+        and res_par.total_usage.get("cached_tokens") == 600
+        and all(r.session_mode == "read-only" for r in res_par.results),
+        f"★★ spawn_parallel 透传 read_only 并准确汇总 total_usage（{res_par.total_usage}）",
+    )
+
+
+# --------------------------------------------------------------------------- #
 # [E] 事件与契约
 # --------------------------------------------------------------------------- #
 def suite_events() -> None:
     print("\n[E] 事件与契约")
-    check(len(list(EventType)) == 24, f"事件类型仍是 24 种（实际 {len(list(EventType))}）")
+    check(len(list(EventType)) == 26, f"事件类型共 26 种（实际 {len(list(EventType))}）")
     src = Path(__file__).resolve().parents[1] / "frontend" / "src" / "types" / "events.ts"
     if src.exists():
         text = src.read_text(encoding="utf-8")
@@ -577,6 +709,7 @@ async def amain() -> int:
         await suite_security(tmp)
         await suite_failures(tmp)
         await suite_p0_2_2(tmp)
+        await suite_wave3_isolation_and_quota(tmp)
         suite_events()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

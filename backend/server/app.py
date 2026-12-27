@@ -124,6 +124,13 @@ class ApprovalBody(BaseModel):
     reason: str = ""
 
 
+class SteerTaskBody(BaseModel):
+    """`POST /api/tasks/{task_id}/steer`：运行中插话纠偏请求体。"""
+
+    message: str = ""
+    text: str = ""
+
+
 class LlmSettingsBody(BaseModel):
     """`PUT /api/settings/llm` 的请求体。
 
@@ -429,7 +436,7 @@ def create_app(
 
         await mcp_manager.restart(server_id)
         reg_report = (
-            scheduler.refresh_mcp_tools(mcp_manager)
+            scheduler.refresh_mcp_tools(mcp_manager, server_id=server_id)
             if hasattr(scheduler, "refresh_mcp_tools")
             else {"registered": []}
         )
@@ -625,6 +632,7 @@ def create_app(
         ★ 不是只给最后一个 final_answer —— 多轮对话要能整段还原。
         """
         tasks = await store.list_tasks(session_id)
+        steers_by_task = await store.list_session_steers(session_id)
         msgs: list[dict[str, Any]] = []
         for t in tasks:
             msgs.append(
@@ -637,6 +645,19 @@ def create_app(
                     "created_at": t["started_at"] or t["created_at"],
                 }
             )
+            for idx, st_item in enumerate(steers_by_task.get(t["task_id"], []), 1):
+                sid = str(st_item.get("id") or f"s{idx}")
+                msgs.append(
+                    {
+                        "message_id": f"m_{t['task_id']}_steer_{sid}",
+                        "session_id": session_id,
+                        "task_id": t["task_id"],
+                        "role": "user",
+                        "kind": "steer",
+                        "content": str(st_item.get("text") or ""),
+                        "created_at": float(st_item.get("ts") or t["started_at"] or t["created_at"]),
+                    }
+                )
             if t.get("result"):
                 msgs.append(
                     {
@@ -1064,6 +1085,26 @@ def create_app(
           最终是否停下要看 `status` 是否变成 `aborted`。
         """
         return await scheduler.cancel(task_id)
+
+    @app.post("/api/tasks/{task_id}/steer")
+    async def steer_task(task_id: str, body: SteerTaskBody) -> dict[str, Any]:
+        """
+        运行中插话纠偏（Mid-Run Steering · Wave 2）。
+
+        ★ 不中断任务、不破坏 KV Cache 前缀：插话按 FIFO 暂存，在当前步骤完成后
+          以用户消息追加注入上下文；任务若已终态则返回 409，不存在返回 404。
+        """
+        content = (body.message or body.text or "").strip()
+        if not content:
+            raise HTTPException(
+                400,
+                detail={"accepted": False, "reason": "empty_message", "note": "插话内容不能为空"},
+            )
+        result = await scheduler.steer(task_id, content)
+        if not result.get("accepted"):
+            code = 404 if result.get("reason") == "task_not_found" else 409
+            raise HTTPException(code, detail=result)
+        return result
 
     # ===================================================================== #
     # Checkpoint 恢复（2026-11-11）

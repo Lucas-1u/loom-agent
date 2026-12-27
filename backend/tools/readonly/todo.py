@@ -22,6 +22,7 @@ class UpdateTodoTool(Tool):
         "只在复杂多步任务中用于跟踪进度和记录关键结论，简单一问一答不要调用。"
     )
     risk = RiskLevel.READ
+    concurrency_safe = False  # 直接改写 TaskState.todos/progress_notes，保持顺序确定性
     parameters: dict[str, Any] = {
         "type": "object",
         "properties": {

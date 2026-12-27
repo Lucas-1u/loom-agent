@@ -46,6 +46,7 @@ export const ENDPOINTS = {
   task: (id: string) => `/api/tasks/${id}`,
   taskEvents: (id: string) => `/api/tasks/${id}/events`,
   cancel: (id: string) => `/api/tasks/${id}/cancel`,
+  steer: (id: string) => `/api/tasks/${id}/steer`,
 
   // ---- 审批 ----
   approvalDecision: (id: string) => `/api/approvals/${id}/decision`,

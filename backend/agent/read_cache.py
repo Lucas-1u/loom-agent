@@ -19,6 +19,19 @@ def read_cache_header(path: str, h: str, lines: Any) -> str:
     return f"[读取 {path} | sha256:{h} | {lines} 行]"
 
 
+_NON_FULL_MARKERS = (
+    "完整内容存于：",
+    "[... 工具结果中间部分已修剪 ...]",
+    "此结果因上下文长度限制被压缩",
+)
+
+
+def _has_full_content(content: str, header: str) -> bool:
+    if not content or header not in content:
+        return False
+    return not any(m in content for m in _NON_FULL_MARKERS)
+
+
 def build_read_index(state: TaskState, history: list[Message]) -> list[dict[str, Any]]:
     """
     生成「已读取文件清单」：让模型决定是否需要重读文件。
@@ -30,7 +43,7 @@ def build_read_index(state: TaskState, history: list[Message]) -> list[dict[str,
         h = str(info.get("hash") or "")
         header = read_cache_header(path, h, info.get("lines"))
         in_ctx = any(
-            m.role == "tool" and header in (m.content or "")
+            m.role == "tool" and _has_full_content(m.content or "", header)
             for m in history
         )
         out.append({
@@ -91,7 +104,7 @@ def read_cache_marker(
         return None
     header = read_cache_header(path, h, res.data.get("lines"))
     for m in history:
-        if m.role == "tool" and header in (m.content or ""):
+        if m.role == "tool" and _has_full_content(m.content or "", header):
             prev = state.read_cache.get(path) or {}
             return (
                 f"（读取复用：{path} 与第 {prev.get('turn', '?')} 轮读到的内容完全一致，"

@@ -163,11 +163,18 @@ function UsageBadge({ usage }: { usage: TokenUsage | null }) {
   if (!usage) return null;
 
   const total = usage.prompt + usage.completion;
+  const hitPct =
+    usage.cached > 0 && usage.prompt > 0
+      ? Math.min(100, Math.round((usage.cached / usage.prompt) * 100))
+      : 0;
   const lines = [
     `模型调用 ${usage.calls} 次`,
     `输入 ${usage.prompt.toLocaleString()} tokens`,
     `输出 ${usage.completion.toLocaleString()} tokens`,
   ];
+  if (usage.cached > 0) {
+    lines.push(`KV 缓存命中 ${usage.cached.toLocaleString()} tokens（${hitPct}%）`);
+  }
   if (usage.reasoning > 0) lines.push(`其中思考 ${usage.reasoning.toLocaleString()} tokens`);
   lines.push(`合计 ${total.toLocaleString()}`, "", "来自 provider 返回的 usage（精确值，不是字符估算）");
 
@@ -182,6 +189,11 @@ function UsageBadge({ usage }: { usage: TokenUsage | null }) {
       <span className="text-slate-600">/</span>
       <span className="font-mono text-slate-200">{fmtTokens(usage.completion)}</span>
       <span>出</span>
+      {usage.cached > 0 && (
+        <span className="ml-1 rounded bg-tone-cyan/15 px-1 py-px font-mono text-[10px] text-tone-cyan">
+          ⚡{hitPct}%
+        </span>
+      )}
     </span>
   );
 }

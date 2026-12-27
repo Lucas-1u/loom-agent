@@ -185,6 +185,7 @@ CREATE TABLE IF NOT EXISTS task_projections (
   prompt_tokens      INTEGER NOT NULL DEFAULT 0,
   completion_tokens  INTEGER NOT NULL DEFAULT 0,
   reasoning_tokens   INTEGER NOT NULL DEFAULT 0,
+  cached_tokens      INTEGER NOT NULL DEFAULT 0,
   llm_calls          INTEGER NOT NULL DEFAULT 0,
   -- v6（对比表 #52）：墙钟时间分解。任务"慢"到底慢在等模型还是跑工具，
   -- 只能靠这两列回答；单看任务总时长会把两种完全不同的瓶颈混成一个数。
@@ -503,6 +504,7 @@ class TaskStore:
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "reasoning_tokens": 0,
+            "cached_tokens": 0,
             "llm_calls": 0,
             # v6：墙钟分解（毫秒）。first_token_ms 记的是**每次调用的 TTFT 之和**，
             # 平均值要除以 llm_calls —— 直接看总和没有意义。
@@ -555,7 +557,7 @@ class TaskStore:
                 # 字段转换用 try 兜住 —— 导入外部任务时 data 可能不是纯数字，
                 # 不能因为一条脏数据就让整个投影重建失败。
                 p["llm_calls"] += 1
-                for _k in ("prompt_tokens", "completion_tokens", "reasoning_tokens"):
+                for _k in ("prompt_tokens", "completion_tokens", "reasoning_tokens", "cached_tokens"):
                     try:
                         p[_k] += int(data.get(_k) or 0)
                     except (TypeError, ValueError):
@@ -588,9 +590,9 @@ class TaskStore:
                    tool_result_count, has_final_answer, final_answer_len,
                    has_error, error_count, budget_exceeded, turn_max,
                    event_count, prompt_tokens, completion_tokens,
-                   reasoning_tokens, llm_calls, llm_ms, tool_ms, first_token_ms,
+                   reasoning_tokens, cached_tokens, llm_calls, llm_ms, tool_ms, first_token_ms,
                    first_ts, last_ts, rebuilt_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                   status            = excluded.status,
                   end_reason        = excluded.end_reason,
@@ -607,6 +609,7 @@ class TaskStore:
                   prompt_tokens     = excluded.prompt_tokens,
                   completion_tokens = excluded.completion_tokens,
                   reasoning_tokens  = excluded.reasoning_tokens,
+                  cached_tokens     = excluded.cached_tokens,
                   llm_calls         = excluded.llm_calls,
                   llm_ms            = excluded.llm_ms,
                   tool_ms           = excluded.tool_ms,
@@ -632,6 +635,7 @@ class TaskStore:
                     int(p.get("prompt_tokens", 0)),
                     int(p.get("completion_tokens", 0)),
                     int(p.get("reasoning_tokens", 0)),
+                    int(p.get("cached_tokens", 0)),
                     int(p.get("llm_calls", 0)),
                     int(p.get("llm_ms", 0)),
                     int(p.get("tool_ms", 0)),
@@ -1168,6 +1172,7 @@ class TaskStore:
                     ("prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
                     ("completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
                     ("reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                    ("cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
                     ("llm_calls", "INTEGER NOT NULL DEFAULT 0"),
                     ("llm_ms", "INTEGER NOT NULL DEFAULT 0"),
                     ("tool_ms", "INTEGER NOT NULL DEFAULT 0"),
@@ -1457,6 +1462,32 @@ class TaskStore:
 
     async def list_tasks(self, session_id: str | None = None) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self.list_tasks_sync, session_id)
+
+    def list_session_steers_sync(self, session_id: str) -> dict[str, list[dict[str, Any]]]:
+        """提取该会话各任务快照里的 steering_notes（仅解析含插话的任务，零额外开销）。"""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT task_id, state_json FROM tasks "
+                "WHERE session_id = ? AND state_json LIKE '%steering_notes%' "
+                "AND state_json NOT LIKE '%\"steering_notes\": []%' "
+                "ORDER BY created_at ASC",
+                (session_id,),
+            ).fetchall()
+        out: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            try:
+                st = json.loads(r["state_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            notes = st.get("steering_notes") if isinstance(st, dict) else None
+            if isinstance(notes, list) and notes:
+                cleaned = [n for n in notes if isinstance(n, dict) and str(n.get("text") or "").strip()]
+                if cleaned:
+                    out[str(r["task_id"])] = cleaned
+        return out
+
+    async def list_session_steers(self, session_id: str) -> dict[str, list[dict[str, Any]]]:
+        return await asyncio.to_thread(self.list_session_steers_sync, session_id)
 
     def delete_session_sync(self, session_id: str) -> dict[str, int]:
         """

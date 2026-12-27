@@ -48,8 +48,10 @@ const MODE_OPTIONS: Array<{ value: SessionMode; label: string; tip: string }> = 
  */
 export function TaskComposer({
   onSubmit,
+  onSteer,
   onStop,
   running,
+  steering = false,
   disabled,
   hint,
   mode,
@@ -64,8 +66,11 @@ export function TaskComposer({
   skills = [],
 }: {
   onSubmit: (goal: string) => void;
+  /** Wave 2：任务运行中实时插话纠偏；返回 true 表示后端已接受并清空输入框 */
+  onSteer?: (message: string) => Promise<boolean> | boolean;
   onStop: () => void;
   running: boolean;
+  steering?: boolean;
   disabled?: boolean;
   hint?: string;
   mode: SessionMode;
@@ -101,9 +106,11 @@ export function TaskComposer({
     el.style.height = `${Math.min(el.scrollHeight, max)}px`;
   }, [text]);
 
+  const isSteerMode = running && Boolean(onSteer);
+
   const slashMatch = useMemo(
-    () => (disabled ? null : detectSlashQuery(text, cursorPos)),
-    [text, cursorPos, disabled],
+    () => (disabled || isSteerMode ? null : detectSlashQuery(text, cursorPos)),
+    [text, cursorPos, disabled, isSteerMode],
   );
   const slashCandidates = useMemo(
     () => (slashMatch ? filterSkills(skills, slashMatch.query) : []),
@@ -160,22 +167,34 @@ export function TaskComposer({
     });
   }, [disabled, text]);
 
-  const canSend = text.trim().length > 0 && !running && !disabled;
+  const canSend =
+    text.trim().length > 0 && !disabled && (isSteerMode ? !steering : !running);
 
-  const submit = useCallback(() => {
+  const submit = useCallback(async () => {
     const goal = text.trim();
-    if (!goal || running || disabled) return;
+    if (!goal || disabled) return;
+    if (isSteerMode && onSteer) {
+      if (steering) return;
+      const accepted = await onSteer(goal);
+      if (accepted) {
+        setText("");
+        setCursorPos(0);
+        setSlashDismissed(false);
+      }
+      return;
+    }
+    if (running) return;
     onSubmit(goal);
     setText("");
     setCursorPos(0);
     setSlashDismissed(false);
-  }, [text, running, disabled, onSubmit]);
+  }, [text, running, disabled, isSteerMode, onSteer, steering, onSubmit]);
 
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    // Ctrl/Cmd + Enter 发送（即便菜单展开也优先发送）
+    // Ctrl/Cmd + Enter 发送或运行中插话（即便菜单展开也优先发送）
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
       e.preventDefault();
-      submit();
+      void submit();
       return;
     }
 
@@ -318,9 +337,11 @@ export function TaskComposer({
             disabled={disabled}
             rows={3}
             placeholder={
-              running
-                ? "任务执行中…… 可以先想好下一条要问什么"
-                : "输入任务，或输入 / 选择技能（如 /solidworks-automation）"
+              isSteerMode
+                ? "任务执行中 · 直接输入补充指令或纠偏（Ctrl+Enter 实时插话，无需停止任务）"
+                : running
+                  ? "任务执行中…… 可以先想好下一条要问什么"
+                  : "输入任务，或输入 / 选择技能（如 /solidworks-automation）"
             }
             className="selectable block w-full resize-none bg-transparent px-3.5 py-2.5 text-[13px] leading-[1.6] text-slate-100 outline-none placeholder:text-slate-600 disabled:cursor-not-allowed"
             style={{ minHeight: "66px" }}
@@ -427,7 +448,7 @@ export function TaskComposer({
                 <kbd className="rounded border border-ink-600 bg-ink-800 px-1 py-0.5 font-mono text-[10px]">
                   Enter
                 </kbd>{" "}
-                发送
+                {isSteerMode ? "插话" : "发送"}
               </span>
               {hint && <span className="text-slate-500">{hint}</span>}
             </div>
@@ -461,16 +482,23 @@ export function TaskComposer({
 
               <button
                 type="button"
-                onClick={submit}
+                onClick={() => void submit()}
                 disabled={!canSend}
+                title={
+                  isSteerMode
+                    ? "不停止当前任务，将这条补充指令注入下一步上下文（Ctrl+Enter）"
+                    : "发送新任务（Ctrl+Enter）"
+                }
                 className={[
                   "rounded-md px-3.5 py-1 text-[12px] font-medium transition-colors",
-                  canSend
-                    ? "bg-tone-blue/85 text-ink-950 hover:bg-tone-blue"
-                    : "cursor-not-allowed bg-ink-700 text-slate-500",
+                  !canSend
+                    ? "cursor-not-allowed bg-ink-700 text-slate-500"
+                    : isSteerMode
+                      ? "bg-tone-amber/90 text-ink-950 hover:bg-tone-amber"
+                      : "bg-tone-blue/85 text-ink-950 hover:bg-tone-blue",
                 ].join(" ")}
               >
-                发送
+                {isSteerMode ? (steering ? "插话中…" : "↳ 插话") : "发送"}
               </button>
             </div>
           </div>

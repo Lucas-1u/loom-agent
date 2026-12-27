@@ -400,24 +400,25 @@ class BudgetConfig:
     # 单轮字符数超过此值就提前压一次（仅在字符兜底模式生效）
     compact_long_turn_chars: int = 20_000
 
-    # ---- 编排引擎（M1 / M4.3）-----------------------------------------
-    # graph = LangGraph 引擎（M2 已实现，M4.3 起为**默认**）；
-    # legacy = 原有 _loop 主循环，保留为可显式切换的兜底路径（暂不删除）。
-    # ★ 未知值必须报错，绝不静默切到别的引擎。
-    orchestrator: str = "graph"
+    # ---- 编排引擎（Wave 3 瘦内核默认）-----------------------------------
+    # loop = 轻量单循环内核（Wave 3 起为**默认**，零 LangGraph 启动开销）；
+    # legacy = loop 的兼容别名；graph = 可选 LangGraph 适配层（显式开启）。
+    orchestrator: str = "loop"
 
-    # ---- Fast-Path 与按需反思（P1 §3.1）--------------------------------
+    # ---- Fast-Path / 反思 / 验证模式（Wave 3 默认关闭 REFLECT）-----------
     fast_path: bool = True
-    reflect_mode: str = "auto"         # auto（按需）| always（每轮）| never（关闭）
+    reflect_mode: str = "never"        # never（默认关闭）| auto（按需）| always（每轮）
     reflect_every_n_turns: int = 4
+    verification_mode: str = "auto"    # auto（Stop Hooks 优先，无则兜底启发式）| hooks | heuristic | off
 
     @classmethod
     def from_env(cls) -> "BudgetConfig":
         return cls(
-            orchestrator=validate_orchestrator(_env("LOOM_ORCHESTRATOR", "graph")),
+            orchestrator=validate_orchestrator(_env("LOOM_ORCHESTRATOR", "loop")),
             fast_path=_env_int("LOOM_FAST_PATH", 1) != 0,
-            reflect_mode=validate_reflect_mode(_env("LOOM_REFLECT_MODE", "auto")),
+            reflect_mode=validate_reflect_mode(_env("LOOM_REFLECT_MODE", "never")),
             reflect_every_n_turns=max(0, _env_int("LOOM_REFLECT_INTERVAL", 4)),
+            verification_mode=validate_verification_mode(_env("LOOM_VERIFICATION_MODE", "auto")),
             context_window=max(0, _env_int("LOOM_CONTEXT_WINDOW", DEFAULT_CONTEXT_WINDOW)),
             compact_max_chars=_env_int("LOOM_COMPACT_CHARS", 60_000),
             compact_keep_turns=_env_int("LOOM_COMPACT_KEEP_TURNS", 3),
@@ -991,27 +992,19 @@ def setup_logging(level: str = "INFO") -> None:
 # --------------------------------------------------------------------------- #
 # 编排引擎（M1）
 # --------------------------------------------------------------------------- #
+ORCHESTRATOR_LOOP = "loop"
 ORCHESTRATOR_LEGACY = "legacy"
 ORCHESTRATOR_GRAPH = "graph"
-ORCHESTRATORS = {ORCHESTRATOR_LEGACY, ORCHESTRATOR_GRAPH}
+ORCHESTRATORS = {ORCHESTRATOR_LOOP, ORCHESTRATOR_LEGACY, ORCHESTRATOR_GRAPH}
 
 
 def validate_orchestrator(value: str) -> str:
-    """
-    校验编排器配置值。
-
-    ★ 为什么 graph 也要在这里拦：M1 只交付"切换入口 + 历史持久化"，
-      graph 引擎尚未实现。如果在这里放行，服务会"假装切换成功"——
-      那正是 M1-A 明确禁止的。graph 已随 M2 实现，M4.3 起成为默认引擎；
-      legacy 仍可用（显式设置 LOOM_ORCHESTRATOR=legacy）。
-    """
+    """校验编排器配置值（loop 默认瘦内核 | legacy 兼容别名 | graph 可选 LangGraph 适配）。"""
     v = (value or "").strip().lower()
     if v not in ORCHESTRATORS:
         raise ValueError(
             f"编排器配置非法：{value!r}（合法值：{' | '.join(sorted(ORCHESTRATORS))}）"
         )
-    # M2：graph 已实现。langgraph 未安装时在引擎构造处报可诊断错误
-    #（不在这里拦 —— 配置合法性与可选依赖的可用性是两件事）。
     return v
 
 
@@ -1019,10 +1012,23 @@ REFLECT_MODES = {"auto", "always", "never"}
 
 
 def validate_reflect_mode(value: str) -> str:
-    """校验反思策略配置（auto=按需 | always=每轮 | never=关闭）。"""
+    """校验反思策略配置（never=默认关闭 | auto=按需 | always=每轮）。"""
     v = (value or "").strip().lower()
     if v not in REFLECT_MODES:
         raise ValueError(
             f"反思策略配置非法：{value!r}（合法值：{' | '.join(sorted(REFLECT_MODES))}）"
+        )
+    return v
+
+
+VERIFICATION_MODES = {"auto", "hooks", "heuristic", "off"}
+
+
+def validate_verification_mode(value: str) -> str:
+    """校验收尾验证策略（auto=Hooks优先/启发式兜底 | hooks=纯Hooks瘦内核 | heuristic=旧启发式 | off=关闭）。"""
+    v = (value or "").strip().lower()
+    if v not in VERIFICATION_MODES:
+        raise ValueError(
+            f"验证模式配置非法：{value!r}（合法值：{' | '.join(sorted(VERIFICATION_MODES))}）"
         )
     return v

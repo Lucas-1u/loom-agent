@@ -64,6 +64,7 @@ export const EVENT_STYLES: Record<EventType, EventVisualStyle> = {
   "user_input.request":  { label: "等待回答", tone: "amber", icon: "?", emphasis: true },
   "user_input.response": { label: "用户回答", tone: "green", icon: "✓" },
   "user_input.expired":  { label: "回答超时", tone: "red",   icon: "◷" },
+  "user.steer":          { label: "运行中插话", tone: "blue", icon: "↳", emphasis: true },
   "permission.mode":   { label: "权限模式", tone: "amber",  icon: "⚿", emphasis: true },
   reflect:             { label: "复盘",     tone: "slate",  icon: "↻" },
   final_answer:        { label: "最终回答", tone: "teal",   icon: "★", emphasis: true },
@@ -108,6 +109,14 @@ export function resolveStyle(
     return d.approved
       ? { ...base, label: "已批准", tone: "green", icon: "✓" }
       : { ...base, label: "已拒绝", tone: "red", icon: "✕" };
+  }
+
+  if (ev.type === "user.steer") {
+    const st = String(d.status ?? "");
+    if (st === "queued") {
+      return { ...base, label: "插话排队", tone: "amber", icon: "↳" };
+    }
+    return { ...base, label: "插话已生效", tone: "blue", icon: "↳" };
   }
 
   if (ev.type === "task.end") {

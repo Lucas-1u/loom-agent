@@ -35,7 +35,11 @@ from typing import Any
 
 from ..agent.checkpoint import LocalDiskCheckpointStore, plan_resume
 from ..agent.core import AgentConfig
-from ..agent.history_log import entries_to_messages, safe_branch_cut
+from ..agent.history_log import (
+    build_session_prior_messages,
+    entries_to_messages,
+    safe_branch_cut,
+)
 from ..models.adapter import Message, ModelAdapter
 from ..tools.registry import ToolRegistry
 from .hub import EventHub
@@ -109,6 +113,8 @@ class TaskScheduler:
         no_desktop_registry: ToolRegistry | None = None,
         llm_settings: object | None = None,
         has_explicit_vision: bool = False,
+        session_carry_turns: int | None = None,
+        session_carry_chars: int | None = None,
     ) -> None:
         self._store = store
         self._hub = hub
@@ -131,6 +137,17 @@ class TaskScheduler:
         self._knowledge = knowledge
         # M5：子任务派生器
         self._spawner = spawner
+        # P0-3：同 Session 多轮上下文衔接预算（环境变量可调，0 = 关闭）
+        self._session_carry_turns = (
+            int(session_carry_turns)
+            if session_carry_turns is not None
+            else max(0, int(os.environ.get("LOOM_SESSION_CARRY_TURNS", "6") or "6"))
+        )
+        self._session_carry_chars = (
+            int(session_carry_chars)
+            if session_carry_chars is not None
+            else max(0, int(os.environ.get("LOOM_SESSION_CARRY_CHARS", "12000") or "12000"))
+        )
 
         self._runtimes: dict[str, TaskRuntime] = {}
         self._session_of: dict[str, str] = {}
@@ -141,6 +158,8 @@ class TaskScheduler:
         self._web_search_of: dict[str, bool] = {}
         # Checkpoint 恢复：待续跑的现场（launch 时取出并清空）
         self._resume_of: dict[str, Any] = {}
+        # Wave 2：排队中任务暂存的运行中插话（launch 时取出传给 TaskRuntime）
+        self._queued_steers: dict[str, list[str]] = {}
         self._running: set[str] = set()
         self._queue: list[str] = []
         self._lock = asyncio.Lock()
@@ -209,11 +228,12 @@ class TaskScheduler:
         await self.pump()
         return await self.describe(tid) or {}
 
-    async def _summarize_abandoned(self, text: str) -> str:
-        """用同一个 adapter 总结被放弃的路径。失败/超时由调用方降级处理。"""
+    async def _summarize_abandoned(self, text: str, *, model: str = "") -> str:
+        """用当前生效的 adapter 总结被放弃的路径。失败/超时由调用方降级处理。"""
         # max_tokens 给足：推理模型会先花一大段 reasoning_content，
         # 预算太小会出现"正文空、只有推理"（讯飞 spark-x2.6 实测过）。
-        reply = await self._adapter.chat(
+        adapter = self._adapter_for({"model": model}) if self._llm_settings is not None else self._adapter
+        reply = await adapter.chat(
             [Message.system(BRANCH_SUMMARY_PROMPT), Message.user(text)],
             temperature=0.2,
             max_tokens=1500,
@@ -312,7 +332,7 @@ class TaskScheduler:
             if abandoned_text.strip():
                 try:
                     summary_text = await asyncio.wait_for(
-                        self._summarize_abandoned(abandoned_text),
+                        self._summarize_abandoned(abandoned_text, model=model),
                         timeout=BRANCH_SUMMARY_TIMEOUT_S,
                     )
                 except asyncio.TimeoutError:
@@ -481,6 +501,8 @@ class TaskScheduler:
 
         mv = self._current_main_vision() if main_vision is None else bool(main_vision)
         drop: list[str] = []
+        if mode != "desktop":
+            drop.extend(n for n in reg.names if "desktop" in n)
         if not self._web_search_of.get(task_id, False) and "web_search" in reg.names:
             drop.append("web_search")
         if not mv:
@@ -498,18 +520,46 @@ class TaskScheduler:
             reg = reg.without(*drop)
         return reg
 
-    def refresh_mcp_tools(self, mcp_manager: Any) -> dict[str, Any]:
-        """MCP Server 重启后增量同步新工具，并重建 read-only / 非桌面派生视图。"""
+    def refresh_mcp_tools(
+        self, mcp_manager: Any, *, server_id: str = ""
+    ) -> dict[str, Any]:
+        """MCP Server 重启后先反注册该 Server 旧工具，再重新发现并重建派生视图。"""
         if mcp_manager is None:
-            return {"registered": [], "skipped": [], "servers": []}
+            return {"registered": [], "skipped": [], "servers": [], "unregistered": []}
         from ..mcp.tool import register_mcp_tools
 
+        if server_id:
+            target_servers = {server_id}
+        else:
+            target_servers = {
+                str(s.get("id") or "")
+                for s in (mcp_manager.status().get("servers") or [])
+                if isinstance(s, dict) and s.get("id")
+            }
+
+        unregistered: list[str] = []
+        if target_servers:
+            for name in list(self._registry.names):
+                tool = self._registry.get(name)
+                src = getattr(tool, "source", None)
+                if (
+                    isinstance(src, dict)
+                    and src.get("kind") == "mcp"
+                    and src.get("server") in target_servers
+                ):
+                    if self._registry.unregister(name):
+                        unregistered.append(name)
+
         report = register_mcp_tools(self._registry, mcp_manager)
+        report["unregistered"] = unregistered
         if self._readonly_registry is not None:
-            self._readonly_registry = self._registry.readonly_view()
+            ro = self._registry.readonly_view()
+            desk = [n for n in ro.names if "desktop" in n]
+            self._readonly_registry = ro.without(*desk) if desk else ro
         if self._no_desktop_registry is not None:
-            self._no_desktop_registry = self._registry.filter(
-                names=[n for n in self._registry.names if "desktop" not in n],
+            desk_all = [n for n in self._registry.names if "desktop" in n]
+            self._no_desktop_registry = (
+                self._registry.without(*desk_all) if desk_all else self._registry.filter(names=self._registry.names)
             )
         return report
 
@@ -698,6 +748,27 @@ class TaskScheduler:
             )
             return self._adapter
 
+    async def _load_session_prior_messages(
+        self, session_id: str, *, exclude_task_id: str
+    ) -> list[Message]:
+        """加载同一 Session 内已完成对话轮次作为新任务的多轮上下文前缀（P0-3）。"""
+        if not session_id or self._session_carry_turns <= 0 or self._session_carry_chars <= 0:
+            return []
+        try:
+            tasks = await self._store.list_tasks(session_id)
+            branches = await self._store.list_branches(session_id)
+        except Exception as exc:  # noqa: BLE001 —— 衔接加载失败不阻断新任务
+            log.warning("加载会话 %s 多轮上下文失败：%s", session_id, exc)
+            return []
+        branch_ids = {str(b.get("task_id") or "") for b in branches if b.get("task_id")}
+        return build_session_prior_messages(
+            tasks,
+            exclude_task_id=exclude_task_id,
+            branch_task_ids=branch_ids,
+            max_turns=self._session_carry_turns,
+            max_chars=self._session_carry_chars,
+        )
+
     async def _launch(self, task_id: str) -> None:
         """真正启动一个任务（锁外执行）。"""
         session_id = self._session_of.get(task_id, "")
@@ -742,6 +813,23 @@ class TaskScheduler:
                 "不限" if task_config.max_tool_calls <= 0 else task_config.max_tool_calls,
             )
 
+        resume_plan = self._resume_of.pop(task_id, None)
+        seed_entries: list[dict[str, Any]] | None = None
+        prior_messages: list[Message] | None = None
+        if resume_plan is None:
+            try:
+                existing_hist = await self._store.load_history(task_id)
+            except Exception:  # noqa: BLE001
+                existing_hist = []
+            if existing_hist:
+                # P0-2：分支任务在入队前已将前缀写入 task_history，启动时直接装载
+                seed_entries = existing_hist
+            else:
+                # P0-3：同会话普通后续追问自动衔接此前已完成轮次
+                prior_messages = await self._load_session_prior_messages(
+                    session_id, exclude_task_id=task_id
+                ) or None
+
         rt = TaskRuntime(
             task_id=task_id,
             session_id=session_id,
@@ -760,7 +848,10 @@ class TaskScheduler:
             knowledge=self._knowledge,
             spawner=self._spawner,
             # Checkpoint 恢复：非空 = 接着断掉的现场继续跑（一次性）
-            resume_plan=self._resume_of.pop(task_id, None),
+            resume_plan=resume_plan,
+            seed_entries=seed_entries,
+            prior_messages=prior_messages,
+            initial_steers=self._queued_steers.pop(task_id, None),
         )
         self._runtimes[task_id] = rt
 
@@ -832,6 +923,7 @@ class TaskScheduler:
                 queued = False
 
         if queued:
+            self._queued_steers.pop(task_id, None)
             now = time.time()
             await self._store.save_task(
                 task_id,
@@ -854,6 +946,58 @@ class TaskScheduler:
             "accepted": False,
             "state": row["status"],
             "note": "任务已结束，无法取消",
+        }
+
+    # ===================================================================== #
+    # 运行中插话纠偏（Mid-Run Steering · Wave 2）
+    # ===================================================================== #
+    async def steer(self, task_id: str, text: str) -> dict[str, Any]:
+        """向运行中或排队中的任务注入用户补充/纠偏指令（不中断、不丢上下文）。"""
+        from ..agent.steering import MAX_PENDING_STEERS, normalize_steer_text
+
+        clean = normalize_steer_text(text)
+        if not clean:
+            return {"accepted": False, "reason": "empty_message", "state": "", "note": "插话内容不能为空"}
+
+        rt = self._runtimes.get(task_id)
+        if rt is not None:
+            if rt.status in TERMINAL:
+                return {
+                    "accepted": False,
+                    "reason": "task_finished",
+                    "state": rt.status,
+                    "note": f"任务已结束（{rt.status}），请直接作为新消息发送",
+                }
+            return rt.steer(clean)
+
+        async with self._lock:
+            if task_id in self._queue:
+                bucket = self._queued_steers.setdefault(task_id, [])
+                if len(bucket) >= MAX_PENDING_STEERS:
+                    return {
+                        "accepted": False,
+                        "reason": "queue_full",
+                        "state": "queued",
+                        "note": "待处理插话过多，请稍候再试",
+                    }
+                bucket.append(clean)
+                return {
+                    "accepted": True,
+                    "steer_id": f"stq_{len(bucket)}",
+                    "text": clean,
+                    "state": "queued",
+                    "pending": len(bucket),
+                    "note": "任务正在排队，插话已暂存并将在启动首轮前生效",
+                }
+
+        row = await self._store.get_task(task_id)
+        if row is None:
+            return {"accepted": False, "reason": "task_not_found", "state": "", "note": "任务不存在"}
+        return {
+            "accepted": False,
+            "reason": "task_finished",
+            "state": row["status"],
+            "note": f"任务已结束（{row['status']}），请直接作为新消息发送",
         }
 
     # ===================================================================== #

@@ -105,6 +105,8 @@ class McpTool(Tool):
         self.parameters = ensure_object_schema(spec.input_schema, tool=spec.name)
         # ★ 风险等级**只**由配置决定，不读 Server 给的 annotations
         self.risk = risk
+        # 外部 MCP Server（如 SolidWorks COM 单线程 STA）默认串行，避免并发重入冲突
+        self.concurrency_safe = False
         self.source = dict(spec.source)
         self.server_instructions = str(getattr(spec, "server_instructions", "") or "").strip()
 

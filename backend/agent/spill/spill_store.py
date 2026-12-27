@@ -13,8 +13,10 @@ Spill 存储后端 —— 对齐 DeepSeek Harness 的 dsh-spill / dsh-spill-loca
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
+import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
@@ -58,6 +60,16 @@ class LocalSpillStore(SpillStore):
         self.base_dir = os.path.abspath(base_dir)
         os.makedirs(self.base_dir, exist_ok=True)
 
+    def _write_sync(self, *, owner: str, tool_name: str, content: str) -> tuple[str, int]:
+        owner_dir = os.path.join(self.base_dir, owner)
+        os.makedirs(owner_dir, exist_ok=True)
+        ts = int(time.time() * 1000)
+        fname = f"{tool_name}_{ts}_{uuid.uuid4().hex[:6]}.txt"
+        abs_path = os.path.join(owner_dir, fname)
+        with open(abs_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return abs_path, os.path.getsize(abs_path)
+
     async def save_text(
         self,
         *,
@@ -65,19 +77,9 @@ class LocalSpillStore(SpillStore):
         tool_name: str,
         content: str,
     ) -> SpillRef:
-        owner_dir = os.path.join(self.base_dir, owner)
-        os.makedirs(owner_dir, exist_ok=True)
-
-        # 时间戳 + 工具名，避免碰撞
-        ts = int(time.time() * 1000)
-        fname = f"{tool_name}_{ts}.txt"
-        abs_path = os.path.join(owner_dir, fname)
-
-        with open(abs_path, "w", encoding="utf-8") as f:
-            f.write(content)
-
-        size = os.path.getsize(abs_path)
-
+        abs_path, size = await asyncio.to_thread(
+            self._write_sync, owner=owner, tool_name=tool_name, content=content
+        )
         return SpillRef(
             locator=abs_path,
             total_bytes=size,

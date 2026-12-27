@@ -75,6 +75,8 @@ export interface Message {
   /** 关联到产生它的 Task（用户消息在任务开始前就存在，此时可以没有） */
   task_id?: string;
   role: MessageRole;
+  /** 可选语义标签（如运行中插话纠偏） */
+  kind?: "steer";
   content: string;
   created_at: number;
 }

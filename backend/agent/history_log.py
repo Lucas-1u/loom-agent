@@ -214,3 +214,95 @@ def dump_entries(entries: list[dict[str, Any]], *, head: int = 3) -> str:
         parts.append(f"#{e.get('seq')}:{e.get('role')}({len(str(e.get('content') or ''))}字)")
     more = f" 等 {len(entries)} 条" if len(entries) > head else ""
     return "[" + ", ".join(parts) + more + "]"
+
+
+# --------------------------------------------------------------------------- #
+# 分支回溯判定 & 同会话多轮上下文衔接（P0-2 / P0-3）
+# --------------------------------------------------------------------------- #
+_AUDIT_FOOTER_MARKERS = (
+    "\n---\n## 机器判定（非模型自述）",
+    "\n---\n## 文件改动范围审计（机器生成）",
+    "\n---\n⚠ 计划中仍有",
+)
+
+
+def strip_answer_footer(text: str) -> str:
+    """去掉最终答复末尾的机器审计附录，避免跨轮回灌冗余噪音。"""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    cut = len(s)
+    for marker in _AUDIT_FOOTER_MARKERS:
+        idx = s.find(marker)
+        if idx >= 0 and idx < cut:
+            cut = idx
+    return s[:cut].strip()
+
+
+def has_rewritten_branch_goal(entries: list[dict[str, Any]]) -> bool:
+    """分支前缀是否因目标改写而回溯注入了源任务 goal（决定新 goal 排在前缀之后）。"""
+    for e in entries or []:
+        if str(e.get("role") or "") == "user" and "分支回溯注入" in str(e.get("content") or ""):
+            return True
+    return False
+
+
+def build_session_prior_messages(
+    tasks: list[dict[str, Any]],
+    *,
+    exclude_task_id: str = "",
+    branch_task_ids: set[str] | None = None,
+    max_turns: int = 6,
+    max_chars: int = 12_000,
+    max_answer_chars: int = 2_400,
+) -> list[Message]:
+    """
+    从同一 Session 已结束的顶层/分支任务构建按时间升序的对话前缀 `[user, assistant, ...]`。
+
+    规则：
+      · 跳过未终态任务、当前任务自身、以及 `spawn_subtask`/`spawn_parallel` 派生的内部子任务；
+      · 剥离机器审计尾注并按预算从最近往前截取，保证既不断片也不撑爆首轮上下文。
+    """
+    if max_turns <= 0 or max_chars <= 0 or not tasks:
+        return []
+    branches = branch_task_ids or set()
+    candidates: list[tuple[str, str]] = []
+    for t in tasks:
+        tid = str(t.get("task_id") or "")
+        if not tid or tid == exclude_task_id:
+            continue
+        if str(t.get("status") or "") not in ("done", "aborted", "failed"):
+            continue
+        parent = str(t.get("parent_task_id") or "").strip()
+        if parent and tid not in branches:
+            continue  # 跳过内部子任务，避免把子任务细节混进顶层会话流
+        goal = str(t.get("goal") or "").strip()
+        ans = strip_answer_footer(str(t.get("result") or ""))
+        if not goal or not ans:
+            continue
+        if len(ans) > max_answer_chars:
+            ans = ans[:max_answer_chars].rstrip() + "…（上轮答复已节选）"
+        candidates.append((goal, ans))
+
+    if not candidates:
+        return []
+
+    chosen: list[tuple[str, str]] = []
+    used_chars = 0
+    for goal, ans in reversed(candidates[-max_turns:]):
+        cost = len(goal) + len(ans)
+        if chosen and used_chars + cost > max_chars:
+            break
+        if not chosen and cost > max_chars:
+            budget = max(200, max_chars - len(goal))
+            ans = ans[:budget].rstrip() + "…"
+            cost = len(goal) + len(ans)
+        chosen.append((goal, ans))
+        used_chars += cost
+
+    chosen.reverse()
+    out: list[Message] = []
+    for goal, ans in chosen:
+        out.append(Message.user(goal))
+        out.append(Message.assistant(ans))
+    return out

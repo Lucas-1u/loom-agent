@@ -217,6 +217,7 @@ class AskUserTool(Tool):
         "required": [],
     }
     risk = RiskLevel.READ
+    concurrency_safe = False  # 涉及前台挂起交互，禁止与其它工具并发
 
     def validate_args(self, args: dict[str, Any]) -> str:
         err = super().validate_args(args)

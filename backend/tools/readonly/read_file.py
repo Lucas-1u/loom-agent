@@ -255,7 +255,8 @@ class ReadFileTool(Tool):
 
             if size >= STREAM_MIN_SIZE:
                 # ---- 流式读取：先探测编码（读前 8KB），再边读边截断 ----
-                raw = open(rp.absolute, "rb").read(8192)
+                with open(rp.absolute, "rb") as _fh:
+                    raw = _fh.read(8192)
                 if b"\x00" in raw:
                     return ToolResult.failure(
                         self.name,
@@ -277,7 +278,7 @@ class ReadFileTool(Tool):
                     rp.absolute, start_line=offset or 1,
                     max_lines=max_lines, max_chars=max_chars, encoding=encoding,
                 )
-                body = "\n".join(stream_lines)
+                body = "".join(stream_lines)
                 numbered = _with_line_numbers(body, start_line=offset or 1)
                 end_idx = (offset or 1) + len(stream_lines) - 1
                 truncated_by_chars = trunc_bytes

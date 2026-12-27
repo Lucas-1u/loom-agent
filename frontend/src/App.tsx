@@ -48,6 +48,8 @@ export default function App() {
   const [banner, setBanner] = useState<string>("");
   /** 模型配置面板是否打开（右上角齿轮 / 「填 Key」快捷入口） */
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** Wave 2：运行中插话提交中状态 */
+  const [steering, setSteering] = useState(false);
   /** 当前工作区可用技能（供输入框 `/` 斜杠选择） */
   const [skills, setSkills] = useState<api.SkillItem[]>([]);
 
@@ -518,6 +520,32 @@ export default function App() {
     }
   }, [task, state.mode]);
 
+  const handleSteer = useCallback(
+    async (message: string): Promise<boolean> => {
+      if (!task) return false;
+      if (state.mode !== "real") {
+        setBanner("演示模式无法发送运行中插话。");
+        return false;
+      }
+      setSteering(true);
+      setBanner("");
+      try {
+        const r = await api.steerTask(task.task_id, message);
+        if (!r.accepted) {
+          setBanner(r.note || "插话未被接受");
+          return false;
+        }
+        return true;
+      } catch (exc) {
+        setBanner(exc instanceof api.ApiError ? exc.note : String(exc));
+        return false;
+      } finally {
+        setSteering(false);
+      }
+    },
+    [task, state.mode],
+  );
+
   const handleApprovalResolve = useCallback(
     async (approvalId: string, approved: boolean) => {
       const item = state.approvals[approvalId];
@@ -652,8 +680,10 @@ export default function App() {
 
         <TaskComposer
           onSubmit={(goal) => void handleSubmit(goal)}
+          onSteer={handleSteer}
           onStop={() => void handleStop()}
           running={busy}
+          steering={steering}
           disabled={!session}
           mode={state.sessionMode}
           onModeChange={handleModeChange}

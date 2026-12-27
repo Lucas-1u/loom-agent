@@ -436,6 +436,42 @@ export function cancelTask(taskId: string): Promise<CancelResult> {
   return request<CancelResult>(ENDPOINTS.cancel(taskId), { method: "POST" });
 }
 
+export interface SteerResult {
+  accepted: boolean;
+  steer_id?: string;
+  text?: string;
+  state: string;
+  pending?: number;
+  turn?: number;
+  reason?: string;
+  note: string;
+}
+
+/** 运行中插话纠偏（POST /api/tasks/{id}/steer） */
+export async function steerTask(taskId: string, message: string): Promise<SteerResult> {
+  try {
+    return await request<SteerResult>(ENDPOINTS.steer(taskId), {
+      method: "POST",
+      body: { message },
+    });
+  } catch (exc) {
+    if (exc instanceof ApiError && exc.status === 409) {
+      const d = exc.detail as { detail?: SteerResult } | null;
+      const inner = d?.detail;
+      if (inner && typeof inner === "object") {
+        return {
+          accepted: false,
+          state: inner.state ?? "",
+          reason: inner.reason ?? "conflict",
+          note: inner.note ?? exc.note,
+        };
+      }
+      return { accepted: false, state: "", reason: "conflict", note: exc.note };
+    }
+    throw exc;
+  }
+}
+
 // --------------------------------------------------------------------------- //
 // 审批
 // --------------------------------------------------------------------------- //

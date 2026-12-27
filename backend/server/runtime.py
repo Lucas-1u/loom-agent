@@ -69,6 +69,9 @@ class TaskRuntime:
         forbidden_paths: list[str] | None = None,
         session_mode: str = "",
         resume_plan: Any = None,
+        seed_entries: list[dict[str, Any]] | None = None,
+        prior_messages: list[Any] | None = None,
+        initial_steers: list[str] | None = None,
     ) -> None:
         self.task_id = task_id
         self.session_id = session_id
@@ -81,6 +84,10 @@ class TaskRuntime:
         self.session_mode = str(session_mode or "")
         # Checkpoint 恢复现场（None = 全新执行）。构造时由调度器装配好传进来。
         self.resume_plan = resume_plan
+        # P0-2 / P0-3 / Wave 2：分支前缀、同会话多轮前缀、排队期暂存插话
+        self.seed_entries = list(seed_entries) if seed_entries else None
+        self.prior_messages = list(prior_messages) if prior_messages else None
+        self.initial_steers = list(initial_steers) if initial_steers else None
 
         self._hub = hub
         self._store = store
@@ -209,6 +216,9 @@ class TaskRuntime:
                 session_mode=self.session_mode,
                 # 恢复现场：非空 = 接着 checkpoint 里断掉的现场继续跑
                 resume=self.resume_plan,
+                seed_entries=self.seed_entries,
+                prior_messages=self.prior_messages,
+                initial_steers=self.initial_steers,
             )
 
             self.status = state.status.value
@@ -427,6 +437,21 @@ class TaskRuntime:
             self.task_id, delay,
         )
         task.cancel()
+
+    def steer(self, text: str) -> dict[str, Any]:
+        """运行中向当前任务注入用户纠偏指令（直通 AgentCore.steer）。"""
+        if self.status in ("done", "aborted", "failed"):
+            return {
+                "accepted": False,
+                "reason": "task_finished",
+                "state": self.status,
+                "note": f"任务已结束（{self.status}），请直接作为新消息发送",
+            }
+        res = self.core.steer(text)
+        res.setdefault("state", self.status)
+        if res.get("accepted"):
+            res.setdefault("note", "插话已收到，将在当前步骤结束后注入上下文")
+        return res
 
     async def resolve_approval(self, approval_id: str, decision: str, reason: str = "") -> bool:
         """

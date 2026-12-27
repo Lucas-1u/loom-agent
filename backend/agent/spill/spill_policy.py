@@ -14,6 +14,7 @@ Spill 策略 —— 对齐 DeepSeek Harness 的 dsh-spill-policy。
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from typing import Any
 
@@ -101,7 +102,7 @@ class SpillPolicyConfig:
     enabled: bool = True
 
 
-def apply_spill(
+async def apply_spill(
     text: str,
     *,
     tool_name: str,
@@ -110,7 +111,7 @@ def apply_spill(
     config: SpillPolicyConfig | None = None,
 ) -> tuple[str, SpillRef | None]:
     """
-    对工具结果文本应用 spill 策略。
+    对工具结果文本应用 spill 策略（异步等待 store.save_text，兼容易测试的同步 stub）。
 
     返回 (处理后文本, SpillRef 或 None)
     """
@@ -122,25 +123,20 @@ def apply_spill(
         return text, None
 
     try:
-        ref = store.save_text(
+        maybe_ref = store.save_text(
             owner=owner,
             tool_name=tool_name,
             content=text,
         )
-    except Exception:
-        # 降级：存盘失败时保留原内容（best-effort）
-        return text, None
-
-    kept, omitted = retain_head_tail(text, cfg.max_inline_chars)
-
-    if omitted > 0:
+        ref = await maybe_ref if inspect.isawaitable(maybe_ref) else maybe_ref
+        if ref is None or not getattr(ref, "locator", ""):
+            return text, None
+        kept, omitted = retain_head_tail(text, cfg.max_inline_chars)
         notice = format_spill_notice(ref, omitted)
-        kept = kept + notice
-    else:
-        notice = format_spill_notice(ref, 0)
-        kept = kept + notice
-
-    return kept, ref
+        return kept + notice, ref
+    except Exception:
+        # 降级：存盘失败时保留原内容（best-effort），由上层做兜底截断
+        return text, None
 
 
 # --------------------------------------------------------------------------- #

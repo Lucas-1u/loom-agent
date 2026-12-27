@@ -410,10 +410,12 @@ async def amain() -> int:
         base = build_default_registry(include_mutating=False)
         # 2026-11-11：清单里多了 load_skill（技能机制，对比表 #24）。
         # 2026-12-15：清单里多了 view_image（思考+多模态统一，只读查看工作区图片）。
+        # 2026-12-25：清单里多了 glob_files / grep_search / update_todo（Agentic Search + 持久进度锚点）。
         # ★ 这个断言的用途是"注入 MCP 不应该改变内置工具清单"，所以内置工具
         #   增删时**必须同步这里** —— 否则会变成"昨天还好好的，今天红了"。
-        check(set(base.names) == {"list_files", "read_file", "capture_screen",
-                                  "view_image", "ask_user", "load_skill"},
+        check(set(base.names) == {"list_files", "read_file", "glob_files", "grep_search",
+                                  "capture_screen", "view_image", "ask_user",
+                                  "load_skill", "update_todo"},
               f"不注入 MCP 时工具清单不变（内置={sorted(base.names)}；vision_look 仅配置视觉模型时出现）")
 
         await suite_p3_solidworks_gateway_and_images(tmp)

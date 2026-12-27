@@ -69,7 +69,9 @@ def test_apply_spill_disabled() -> None:
     from backend.agent.spill.spill_policy import apply_spill, SpillPolicyConfig
 
     cfg = SpillPolicyConfig(enabled=False, max_inline_chars=100)
-    text, ref = apply_spill("hello world", tool_name="read_file", owner="t1", store=None, config=cfg)
+    text, ref = asyncio.run(
+        apply_spill("hello world", tool_name="read_file", owner="t1", store=None, config=cfg)
+    )
     check("关闭时原样返回", text == "hello world")
     check("关闭时不存盘", ref is None)
 
@@ -85,19 +87,106 @@ def test_apply_spill_store_failure() -> None:
 
     cfg = SpillPolicyConfig(enabled=True, max_inline_chars=10)
     text = "a" * 100
-    result, ref = asyncio.get_event_loop().run_until_complete(
-        _apply_async(text, BadStore(), cfg)
-    ) if False else (None, None)
+    result, ref = asyncio.run(
+        apply_spill(text, tool_name="read_file", owner="t1", store=BadStore(), config=cfg)
+    )
+    check("异步 store 异常时优雅降级返回原文", result == text and ref is None)
 
-    # apply_spill 是同步的（save_text 是 async），需要特殊处理
-    # 这里直接验证：store=None 时返回原内容
-    text2, ref2 = apply_spill(text, tool_name="read_file", owner="t1", store=None, config=cfg)
-    check("无 store 时退化为原内容", ref2 is None)
+    text2, ref2 = asyncio.run(
+        apply_spill(text, tool_name="read_file", owner="t1", store=None, config=cfg)
+    )
+    check("无 store 时退化为原内容", text2 == text and ref2 is None)
 
 
-async def _apply_async(text, store, cfg):
-    from backend.agent.spill.spill_policy import apply_spill
-    return apply_spill(text, tool_name="read_file", owner="t1", store=store, config=cfg)
+def test_apply_spill_e2e_core_and_pruner() -> None:
+    """P0-1 回归：异步 apply_spill + 阈值不再倒挂 + AgentCore/TaskRuntime 端到端接线"""
+    print("[J] P0-1 Spill 异步落盘 / 阈值衔接 / Pruner 与 Runtime 端到端")
+    from backend.agent.core import AgentConfig, AgentCore
+    from backend.agent.read_cache import build_read_index
+    from backend.agent.spill import LocalSpillStore, SpillPolicyConfig, apply_spill
+    from backend.agent.tool_result_pruner import PrunerConfig, prune_messages
+    from backend.config import SpillConfig
+    from backend.models.adapter import FakeAdapter, ModelReply, ToolCall
+    from backend.server.hub import EventHub
+    from backend.server.runtime import TaskRuntime
+    from backend.server.store import TaskStore
+    from backend.tools.registry import build_default_registry
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = LocalSpillStore(os.path.join(tmp, ".loom_spill"))
+        cfg = SpillPolicyConfig(enabled=True, max_inline_chars=12_000)
+        long_text = "HEAD-" + ("Z" * 16_000) + "-TAIL"
+        kept, ref = asyncio.run(
+            apply_spill(long_text, tool_name="read_file", owner="t_async", store=store, config=cfg)
+        )
+        check("async apply_spill 成功返回 SpillRef", ref is not None and os.path.isfile(ref.locator))
+        check("spill 保留首尾并附路径提示", "HEAD-" in kept and "-TAIL" in kept and ref.locator in kept)
+        with open(ref.locator, "r", encoding="utf-8") as fh:
+            check("落盘文件保留 100% 完整原文", fh.read() == long_text)
+
+        # AgentCore 端到端：15,000 字符大文件必须绕过 8,000 硬截断直接触发 Spill
+        big_file = os.path.join(tmp, "large.txt")
+        lines_15k = [f"L{i:04d}:" + ("A" * 40) for i in range(360)]  # ~16,500 chars
+        with open(big_file, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines_15k) + "\n")
+
+        reg = build_default_registry(include_mutating=False, skills=False)
+        adapter = FakeAdapter([
+            ModelReply(tool_calls=[ToolCall("c1", "read_file", '{"path":"large.txt"}', {"path": "large.txt"})]),
+            ModelReply(content="读取完成，共 360 行"),
+        ])
+        core = AgentCore(
+            adapter, reg,
+            config=AgentConfig(use_plan_phase=False, use_reflect_phase=False, fast_path=False),
+            spill_store=store,
+            spill_enabled=True,
+            spill_max_inline_chars=12_000,
+        )
+        st = asyncio.run(core.run("查看 large.txt", workspace=tmp))
+        check("AgentCore 端到端真实触发 Spill（不再被 8,000 提前截断）", st.status.value == "done" and core._spill_count == 1)
+        tool_msgs = [m for m in core._history if m.role == "tool"]
+        check("Spill 后 tool 消息含完整内容存盘提示", bool(tool_msgs) and "完整内容存于：" in tool_msgs[0].content)
+        # 验证落盘原文包含文件最末尾 L0359（证明未在 8,000 字符处被提前截断）
+        spilled_files = []
+        for root_d, _ds, fs in os.walk(os.path.join(tmp, ".loom_spill", st.task_id)):
+            spilled_files.extend(os.path.join(root_d, f) for f in fs)
+        check("Spill 目录生成完整溢出文件", len(spilled_files) == 1)
+        if spilled_files:
+            with open(spilled_files[0], "r", encoding="utf-8") as fh:
+                spilled_body = fh.read()
+            check("溢出文件含尾部 L0359（完整未截断）", "L0359:" in spilled_body)
+        idx = build_read_index(st, core._history)
+        check("Spill 后 read_index 诚实标记 in_context=False", bool(idx) and idx[0]["in_context"] is False)
+
+        # 10,000 字符文件（8,192 < len <= 12,000）：不 spill 但能被 Pruner 真实修剪
+        mid_file = os.path.join(tmp, "medium.txt")
+        with open(mid_file, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(f"M{i:04d}:" + ("B" * 35) for i in range(230)) + "\n")
+        adapter2 = FakeAdapter([
+            ModelReply(tool_calls=[ToolCall("c2", "read_file", '{"path":"medium.txt"}', {"path": "medium.txt"})]),
+            ModelReply(content="读取 medium.txt 完成"),
+        ])
+        core2 = AgentCore(
+            adapter2, reg,
+            config=AgentConfig(use_plan_phase=False, use_reflect_phase=False, fast_path=False),
+            spill_store=store,
+            spill_enabled=True,
+            spill_max_inline_chars=12_000,
+        )
+        asyncio.run(core2.run("查看 medium.txt", workspace=tmp))
+        check("10k 文本不触发 Spill", core2._spill_count == 0)
+        _new_h, pruned = prune_messages(core2._history, config=PrunerConfig(threshold_chars=8_192, head_chars=4_096, tail_chars=1_024))
+        check("10k 文本可被默认 8,192 阈值 Pruner 真实修剪", pruned == 1)
+
+        # TaskRuntime + AgentConfig.spill 接线验证
+        acfg = AgentConfig(spill=SpillConfig(enabled=True, max_inline_chars=12_000))
+        rt = TaskRuntime(
+            task_id="t_rt_spill", session_id="s_rt", goal="test", workspace=tmp,
+            model="fake", adapter=FakeAdapter(), registry=reg, config=acfg,
+            hub=EventHub(), store=TaskStore(os.path.join(tmp, "rt.db")),
+        )
+        check("TaskRuntime 读取 config.spill 并装配 LocalSpillStore",
+              rt.core._spill_store is not None and rt.core._spill_policy_config.enabled is True)
 
 
 def test_local_spill_store() -> None:
@@ -241,6 +330,7 @@ def main() -> int:
     test_prune_text()
     test_prune_messages()
     test_read_file_streaming()
+    test_apply_spill_e2e_core_and_pruner()
 
     print("=" * 70)
     print(f"结果：{PASS}/{PASS + FAIL} 通过")

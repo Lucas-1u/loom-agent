@@ -351,6 +351,33 @@ eq(exited.sessionMode, "read-only", "★ 退出演示模式保留权限选择");
     ev3k.length === 3000 && ev3k[0].seq === 1 && ev3k[2999].seq === 3000 && elapsedMs < 500,
     `★ 3000 条高频递增 APPEND_EVENT 用时 ${elapsedMs.toFixed(1)}ms (< 500ms)`,
   );
+
+  // ---- 4. Wave 2：user.steer 事件投影到 ChatView 消息（queued + applied 幂等去重 + 会话隔离）----
+  let stSteer = reducer(emptyStore(), { type: "CREATE_SESSION", session: sess("sS1", "D:\\P1") });
+  stSteer = reducer(stSteer, { type: "CREATE_SESSION", session: sess("sS2", "D:\\P2") });
+  stSteer = reducer(stSteer, {
+    type: "START_TASK",
+    task: task("tS1", "sS1", "原任务"),
+    userMessage: userMsg("uS1", "sS1", "tS1", "原任务"),
+  });
+  stSteer = reducer(stSteer, { type: "SET_ACTIVE_SESSION", sessionId: "sS2" });
+  stSteer = reducer(stSteer, {
+    type: "APPEND_EVENT",
+    event: mkEv(1, "user.steer", { steer_id: "st_abc", text: "改查 b.py", status: "queued" }, 1, "tS1"),
+  });
+  stSteer = reducer(stSteer, {
+    type: "APPEND_EVENT",
+    event: mkEv(2, "user.steer", { steer_id: "st_abc", text: "改查 b.py", status: "applied" }, 2, "tS1"),
+  });
+  const s1Steers = (stSteer.messages.sS1 ?? []).filter((m) => m.kind === "steer");
+  const s2Msgs = stSteer.messages.sS2 ?? [];
+  ok(
+    s1Steers.length === 1
+      && s1Steers[0].message_id === "m_tS1_steer_st_abc"
+      && s1Steers[0].content === "改查 b.py"
+      && s2Msgs.length === 0,
+    "★★ user.steer queued+applied 按 steer_id 幂等生成 1 条插话消息且严格隔离在所属会话",
+  );
 }
 
 console.log(`\n结果：${pass}/${pass + fail} 通过`);

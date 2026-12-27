@@ -200,17 +200,35 @@ class ShellExecutor:
 
     async def run(self, spec: dict[str, Any], *, timeout_s: float,
                   cancel_event: Any = None) -> ExecResult:
+        import os
         from ..tools.exec.shells import ShellUnavailable, run_command
+        from ..tools.path_safety import PathViolation, resolve_in_workspace
 
         command = str(spec.get("command") or "").strip()
         if not command:
             return ExecResult(error="shell 步骤缺少 command", retryable=False)
-        cwd = str(spec.get("cwd") or "") or self.workspace
-        if not cwd:
-            return ExecResult(error="shell 步骤没有工作目录", retryable=False)
+        raw_cwd = str(spec.get("cwd") or "").strip()
+        if self.workspace:
+            rel = raw_cwd or "."
+            try:
+                resolved = resolve_in_workspace(self.workspace, rel, must_exist=True)
+            except PathViolation as exc:
+                return ExecResult(error=f"工作目录不在允许范围内：{exc}", retryable=False)
+            if not os.path.isdir(resolved.absolute):
+                return ExecResult(error=f"cwd 不是目录：{rel}", retryable=False)
+            cwd = resolved.absolute
+        else:
+            cwd = raw_cwd
+            if not cwd:
+                return ExecResult(error="shell 步骤没有工作目录", retryable=False)
+
+        acl_mode = os.environ.get("LOOM_ACL_MODE", "").strip().lower() or None
         try:
-            result = await run_command(command, cwd=cwd, shell=str(spec.get("shell") or "auto"),
-                                       timeout=timeout_s, cancel_event=cancel_event)
+            result = await run_command(
+                command, cwd=cwd, shell=str(spec.get("shell") or "auto"),
+                timeout=timeout_s, cancel_event=cancel_event,
+                acl_mode=acl_mode, workspace_root=self.workspace or cwd,
+            )
         except ShellUnavailable as exc:
             return ExecResult(error=str(exc), retryable=False)
         except asyncio.CancelledError:
@@ -224,6 +242,9 @@ class ShellExecutor:
             "timed_out": result.timed_out, "cancelled": result.cancelled,
             "duration_ms": result.duration_ms,
         }
+        if result.spawn_error:
+            value["spawn_error"] = result.spawn_error
+            return ExecResult(value=value, error=result.spawn_error, retryable=False)
         if result.cancelled:
             return ExecResult(value=value, cancelled=True, error="命令被取消", resumable=False)
         if result.timed_out:

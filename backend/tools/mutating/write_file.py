@@ -63,8 +63,8 @@ class WriteFileTool(Tool):
     name = "write_file"
     description = (
         "在工作区内新建文件，或覆盖已有文件的全部内容。"
-        "此操作会修改磁盘上的文件，需要用户批准后才会真正执行。"
-        "若只是修改文件中一小段，请优先考虑使用 edit_file（本版本暂未提供）。"
+        "覆盖前会自动备份原文件到 .loom_backup/；调用后会直接落盘执行（无人工审批弹窗）。"
+        "若只是修改文件中一小段，请优先使用 edit_file。"
     )
     parameters = {
         "type": "object",

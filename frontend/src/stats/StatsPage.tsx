@@ -33,6 +33,8 @@ interface Totals {
   prompt_tokens: number;
   completion_tokens: number;
   reasoning_tokens: number;
+  cached_tokens?: number;
+  cache_hit_rate?: number;
   llm_calls: number;
   tool_calls: number;
   events: number;
@@ -192,6 +194,14 @@ export function StatsPage() {
             hint={`${t.llm_calls} 次模型调用`}
             tone="blue"
           />
+          {(t.cached_tokens ?? 0) > 0 && (
+            <Card
+              label="KV 缓存命中"
+              value={`${Math.round((t.cache_hit_rate ?? 0) * 100)}%`}
+              hint={`命中 ${fmt(t.cached_tokens ?? 0)} / ${fmt(t.prompt_tokens)} 输入 tokens`}
+              tone="green"
+            />
+          )}
           <Card
             label="输出 tokens"
             value={fmt(t.completion_tokens)}

@@ -56,6 +56,10 @@ export function deriveRunHint(
       return d.approved
         ? { text: "已批准，继续执行…", tone: "green", spinning: true }
         : { text: "已拒绝，Agent 正在调整…", tone: "red", spinning: true };
+    case "user.steer":
+      return d.status === "queued"
+        ? { text: "收到你的插话，本步结束后立即调整…", tone: "amber", spinning: true }
+        : { text: "已收到你的补充指令，正在按新方向推进…", tone: "blue", spinning: true };
     case "final_answer":
       return { text: "正在收尾…", tone: "teal", spinning: true };
     default:

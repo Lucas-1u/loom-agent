@@ -3094,6 +3094,10 @@ async def main() -> int:
         await test_ux_repeat_reset_and_audit_ignore(sb)
         await test_budget_proactive_multi_extension(sb)
         await test_persistent_todo_progress_anchor(sb)
+        await test_wave1_parallel_kv_and_file_fixes(sb)
+        await test_wave2_mid_run_steering(sb)
+        await test_wave2_memory_and_multiedit(sb)
+        await test_wave3_thin_kernel_and_hooks(sb)
     finally:
         sb.cleanup()
 
@@ -4426,15 +4430,14 @@ async def test_m1_orchestrator_and_history(sb: Sandbox) -> None:
     check(validate_orchestrator("graph") == "graph", "★ graph 配置合法（M2 已实现）")
 
     cfg = AgentConfig(max_turns=4)
-    check(cfg.orchestrator == "graph", f"★ 默认 graph（M4.3 起；实际 {cfg.orchestrator}）")
+    check(cfg.orchestrator == "loop", f"★ 默认瘦内核 loop（Wave 3 起；实际 {cfg.orchestrator}）")
 
-    # ---- 1b. M4.3：默认引擎真的走 graph，显式 legacy 仍可用 ----
-    # 只看配置字段不够 —— 要看**实际执行路径**（state.engine / graph_trace）。
+    # ---- 1b. Wave 3：默认引擎走瘦内核 loop，显式 legacy / graph 仍可用 ----
     core_d = AgentCore(FakeAdapter([ModelReply(content="完成。")]), build_default_registry(),
                        config=AgentConfig(max_turns=4, min_evidence=0), bus=EventBus())
     st_d = await core_d.run("读一下 main.py", workspace=sb.dir)
-    check(st_d.engine == "graph" and bool(st_d.graph_trace),
-          f"★ 未配置时实际执行路径是 graph（{st_d.engine}, trace={st_d.graph_trace[:3]}）")
+    check(st_d.engine == "loop" and st_d.graph_trace == [],
+          f"★ 未配置时实际执行路径是瘦内核 loop（{st_d.engine}, trace={st_d.graph_trace}）")
     core_l = AgentCore(FakeAdapter([ModelReply(content="完成。")]), build_default_registry(),
                        config=AgentConfig(max_turns=4, min_evidence=0, orchestrator="legacy"),
                        bus=EventBus())
@@ -6511,6 +6514,648 @@ async def test_persistent_todo_progress_anchor(sb: Sandbox) -> None:
         and any(e.source == "list_files" for e in st_e2e.evidence_summary),
         "★ 端到端：默认收敛到 update_todo（关闭前置 PLAN）、实时同步 plan 事件（doing）且不伪造观测证据",
     )
+
+
+async def test_wave1_parallel_kv_and_file_fixes(sb: Sandbox) -> None:
+    """[W1] 只读工具并发 / KV Cache 稳定与 cached_tokens / edit_file 与 read_file 修复回归。"""
+    print("\n[W1] 只读并发工具调度 / KV Cache 稳固 / 文件工具修复")
+    import time as _t
+    from types import SimpleNamespace
+    from backend.agent.tool_batch import partition_tool_calls
+    from backend.mcp.client import DiscoveredTool
+    from backend.mcp.tool import McpTool
+    from backend.models.openai_compat import OpenAICompatAdapter, _extract_cached_tokens
+    from backend.tools.base import Tool, ToolContext, ToolResult
+    from backend.tools.mutating.edit_file import EditFileTool
+    from backend.tools.readonly.read_file import ReadFileTool, STREAM_MIN_SIZE
+    from backend.tools.registry import ToolRegistry
+
+    # 1) 并发分组与不可并发工具守卫
+    class _SlowRead(Tool):
+        name = "slow_read"
+        description = "模拟耗时只读工具"
+        parameters = {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+        risk = RiskLevel.READ
+
+        async def run(self, args: dict, ctx: ToolContext) -> ToolResult:
+            await asyncio.sleep(0.15)
+            return ToolResult.success(self.name, f"ok:{args['id']}", data={"id": args["id"]})
+
+    class _SerialWrite(Tool):
+        name = "serial_write"
+        description = "模拟串行写工具"
+        parameters = {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
+        risk = RiskLevel.WRITE
+
+        async def run(self, args: dict, ctx: ToolContext) -> ToolResult:
+            return ToolResult.success(self.name, f"w:{args['id']}")
+
+    reg_par = ToolRegistry()
+    reg_par.register(_SlowRead(), group="readonly")
+    reg_par.register(_SerialWrite(), group="mutating")
+    c_seq = [
+        tc("r1", "slow_read", {"id": "1"}),
+        tc("r2", "slow_read", {"id": "2"}),
+        tc("r3", "slow_read", {"id": "3"}),
+        tc("w1", "serial_write", {"id": "w"}),
+        tc("r4", "slow_read", {"id": "4"}),
+        tc("r5", "slow_read", {"id": "5"}),
+    ]
+    parts = partition_tool_calls(reg_par, c_seq)
+    check(
+        [(p, [x.id for x in g]) for p, g in parts]
+        == [(True, ["r1", "r2", "r3"]), (False, ["w1"]), (True, ["r4", "r5"])],
+        f"★ partition_tool_calls 精确按连续只读段分组（{[(p, len(g)) for p, g in parts]}）",
+    )
+
+    default_reg = build_default_registry()
+    spec_mcp = DiscoveredTool(
+        server_id="sw", name="sw_get", description="read",
+        input_schema={"type": "object", "properties": {}},
+    )
+    mcp_tool = McpTool(None, spec_mcp, risk=RiskLevel.READ)  # type: ignore[arg-type]
+    check(
+        default_reg.get("read_file").is_concurrency_safe is True
+        and default_reg.get("grep_search").is_concurrency_safe is True
+        and default_reg.get("ask_user").is_concurrency_safe is False
+        and default_reg.get("update_todo").is_concurrency_safe is False
+        and mcp_tool.is_concurrency_safe is False,
+        "★ ask_user / update_todo / MCP 工具均强制串行，纯只读内置工具可并发",
+    )
+
+    # 2) AgentCore 端到端并发执行 3 个 0.15s 只读工具（总耗时应远低于 0.45s 串行时间，且顺序确定）
+    bus_p = EventBus()
+    evs_p = collect(bus_p)
+    core_p = AgentCore(
+        FakeAdapter([
+            ModelReply(tool_calls=[
+                tc("p1", "slow_read", {"id": "A"}),
+                tc("p2", "slow_read", {"id": "B"}),
+                tc("p3", "slow_read", {"id": "C"}),
+            ]),
+            ModelReply(content="并发读取完成"),
+        ]),
+        reg_par,
+        config=AgentConfig(max_turns=5, min_evidence=1, use_plan_phase=False, use_reflect_phase=False, fast_path=False),
+        bus=bus_p,
+    )
+    t0 = _t.perf_counter()
+    st_p = await core_p.run("并行读取 A B C", workspace=sb.dir)
+    elapsed = _t.perf_counter() - t0
+    await bus_p.drain()
+    tr_ids = [e.data["call_id"] for e in evs_p if e.type == EventType.TOOL_RESULT.value]
+    check(
+        st_p.status == TaskStatus.DONE and elapsed < 0.38 and tr_ids == ["p1", "p2", "p3"],
+        f"★★ 3 个 0.15s 只读工具真正并发完成（{elapsed:.2f}s < 0.38s）且事件顺序严格保序 {tr_ids}",
+    )
+
+    # 3) 并发批次预算守卫：max_tool_calls=2 时第 3 个并行调用必须被拦截
+    core_b = AgentCore(
+        FakeAdapter([
+            ModelReply(tool_calls=[
+                tc("b1", "slow_read", {"id": "1"}),
+                tc("b2", "slow_read", {"id": "2"}),
+                tc("b3", "slow_read", {"id": "3"}),
+            ]),
+            ModelReply(content="预算边界收敛"),
+        ]),
+        reg_par,
+        config=AgentConfig(
+            max_turns=5, max_tool_calls=2, min_evidence=1,
+            use_plan_phase=False, use_reflect_phase=False, fast_path=False,
+            budget_extend_enabled=False,
+        ),
+    )
+    st_b = await core_b.run("检查预算", workspace=sb.dir)
+    ok_cnt = sum(1 for e in st_b.tool_events if e.ok)
+    deny_cnt = sum(1 for e in st_b.tool_events if not e.ok)
+    check(ok_cnt == 2 and deny_cnt == 1, f"★ 并发批次严格遵守 max_tool_calls=2（ok={ok_cnt}, deny={deny_cnt}）")
+
+    # 4) KV Cache 稳固：系统提示词不再重复贴 tool_lines；OpenAICompatAdapter 保留 tools + tool_choice="none" 且支持 400 降级；解析 cached_tokens
+    check("# 本次可用工具" not in core_p._system_prompt, "★ 系统提示词不再重复注入 # 本次可用工具")
+
+    class _FakeCompletions:
+        def __init__(self, fail_none: bool = False) -> None:
+            self.payloads: list[dict] = []
+            self.fail_none = fail_none
+
+        async def create(self, **payload):
+            self.payloads.append(dict(payload))
+            if self.fail_none and payload.get("tool_choice") == "none":
+                raise RuntimeError("Error code: 400 - invalid tool_choice none")
+            return SimpleNamespace(
+                model="fake-gpt",
+                choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="ok", tool_calls=None))],
+                usage=SimpleNamespace(
+                    prompt_tokens=1000, completion_tokens=50,
+                    prompt_tokens_details=SimpleNamespace(cached_tokens=850),
+                ),
+            )
+
+    ad_ok = OpenAICompatAdapter(provider="deepseek", model="m1", base_url="http://127.0.0.1:9/v1", api_key="k")
+    fc_ok = _FakeCompletions(fail_none=False)
+    ad_ok._client = SimpleNamespace(chat=SimpleNamespace(completions=fc_ok))
+    r_none = await ad_ok.chat([Message.user("hi")], default_reg.to_specs(), tool_choice="none")
+    check(
+        bool(fc_ok.payloads[0].get("tools"))
+        and fc_ok.payloads[0].get("tool_choice") == "none"
+        and r_none.cached_tokens == 850,
+        "★★ OpenAICompatAdapter 禁工具阶段保留 tools + tool_choice='none' 并解析 cached_tokens=850",
+    )
+
+    ad_fb = OpenAICompatAdapter(provider="deepseek", model="m1", base_url="http://127.0.0.1:9/v1", api_key="k")
+    fc_fb = _FakeCompletions(fail_none=True)
+    ad_fb._client = SimpleNamespace(chat=SimpleNamespace(completions=fc_fb))
+    await ad_fb.chat([Message.user("hi")], default_reg.to_specs(), tool_choice="none")
+    check(
+        ad_fb._tool_choice_none_unsupported is True
+        and "tools" not in fc_fb.payloads[-1]
+        and "tool_choice" not in fc_fb.payloads[-1],
+        "★★ 端点拒绝 tool_choice='none' 时安全降级为同时剥离 tools 与 tool_choice 并记忆",
+    )
+    check(
+        _extract_cached_tokens(SimpleNamespace(prompt_cache_hit_tokens=600)) == 600
+        and _extract_cached_tokens(SimpleNamespace(cache_read_input_tokens=400)) == 400,
+        "★ _extract_cached_tokens 兼容 DeepSeek 与 Anthropic 缓存字段",
+    )
+
+    # 5) edit_file count>1 行号模糊定位修复 + read_file >=10MB 流式读取不翻倍换行
+    ed_path = os.path.join(sb.dir, "dup_fuzzy.py")
+    with open(ed_path, "w", encoding="utf-8") as fh:
+        fh.write("x = 1\ny = 2\n  val = 10\n\n\nval = 10\n  val = 10\n")
+    ed_res = await EditFileTool().run(
+        {"path": "dup_fuzzy.py", "old_string": "  val = 10", "new_string": "val = 99", "line": 6},
+        ToolContext(workspace=sb.dir),
+    )
+    with open(ed_path, "r", encoding="utf-8") as fh:
+        ed_lines = fh.read().splitlines()
+    check(
+        ed_res.ok and ed_lines[2] == "  val = 10" and ed_lines[5] == "val = 99" and ed_lines[6] == "  val = 10",
+        f"★ edit_file count>1 行号模糊定位精确改第 6 行而非第 3 行（line3={ed_lines[2]!r}, line6={ed_lines[5]!r}, line7={ed_lines[6]!r}）",
+    )
+    ed_miss = await EditFileTool().run(
+        {"path": "dup_fuzzy.py", "old_string": "  val = 10", "new_string": "val = 0", "line": 1},
+        ToolContext(workspace=sb.dir),
+    )
+    check(
+        not ed_miss.ok and "{count}" not in str((ed_miss.error or {}).get("hint", "")),
+        "★ edit_file 错误提示不再泄漏字面量 {count}",
+    )
+
+    big_stream = os.path.join(sb.dir, "stream_check.txt")
+    chunk_line = ("abcdefghij" * 100) + "\n"  # 1001 bytes/line
+    with open(big_stream, "w", encoding="utf-8") as fh:
+        fh.write("FIRST_LINE\nSECOND_LINE\n")
+        fh.write(chunk_line * (STREAM_MIN_SIZE // len(chunk_line) + 2))
+    rf_res = await ReadFileTool().run(
+        {"path": "stream_check.txt", "offset": 1, "limit": 2},
+        ToolContext(workspace=sb.dir),
+    )
+    rf_content = str((rf_res.data or {}).get("content", ""))
+    check(
+        rf_res.ok and len(rf_content.splitlines()) == 2 and "FIRST_LINE" in rf_content and "SECOND_LINE" in rf_content,
+        f"★ read_file >=10MB 流式读取不再翻倍换行（lines={len(rf_content.splitlines())}）",
+    )
+
+
+async def test_wave2_mid_run_steering(sb: Sandbox) -> None:
+    """[W2-STEER] 运行中插话纠偏：FIFO/双引擎/禁过早收尾/压缩留存/权限不放宽。"""
+    print("\n[W2-STEER] 运行中插话纠偏（Mid-Run Steering）")
+    from backend.agent.compaction import build_state_block
+    from backend.agent.steering import SteerInbox, normalize_steer_text
+    from backend.tools.base import Tool, ToolContext, ToolResult
+
+    # 1) 纯队列逻辑：/steer 前缀归一化、空值拦截、容量上限、FIFO 排空
+    check(normalize_steer_text("  /steer  改查 b.py  ") == "改查 b.py", "★ normalize_steer_text 自动剥离 /steer 前缀")
+    check(normalize_steer_text("/steer") == "" and normalize_steer_text("   ") == "", "空白或裸 /steer 归一为空")
+    inbox = SteerInbox(max_pending=2)
+    m1 = inbox.enqueue("第一条", turn=1)
+    m2 = inbox.enqueue("/steer 第二条", turn=1)
+    overflowed = False
+    try:
+        inbox.enqueue("第三条", turn=1)
+    except OverflowError:
+        overflowed = True
+    drained = inbox.drain()
+    check(
+        overflowed and [x.text for x in drained] == ["第一条", "第二条"] and not inbox.has_pending()
+        and m1.steer_id != m2.steer_id,
+        "★ SteerInbox 遵循 FIFO、容量上限与原子排空",
+    )
+
+    # 2) 双引擎端到端（graph + legacy）：工具执行中途连续插话 → 跳过冗余 REFLECT → 下轮 ACT 看到合并指令
+    for orch in ("graph", "legacy"):
+        core_holder: list[AgentCore] = []
+
+        class _SteerTriggerTool(Tool):
+            name = "trigger_steer"
+            description = "simulate tool work during which user steers"
+            risk = RiskLevel.READ
+            parameters = {"type": "object", "properties": {}}
+
+            async def run(self, args: dict, ctx: ToolContext) -> ToolResult:
+                core_ref = core_holder[0]
+                r1 = core_ref.steer("别改 a.py，改成检查 b.py")
+                r2 = core_ref.steer("/steer 并在最后输出 JSON 汇总")
+                assert r1["accepted"] and r2["accepted"] and r2["pending"] == 2
+                return ToolResult.success("trigger_steer", "tool-done", data={"ok": True})
+
+        reg_s = ToolRegistry()
+        reg_s.register(_SteerTriggerTool(), group="readonly")
+        ad_s = FakeAdapter([
+            ModelReply(tool_calls=[tc("s1", "trigger_steer", {})]),
+            ModelReply(content='{"result": "已按插话改为检查 b.py"}'),
+        ])
+        bus_s = EventBus()
+        evs_s = collect(bus_s)
+        core_s = AgentCore(
+            ad_s, reg_s,
+            config=AgentConfig(
+                orchestrator=orch, max_turns=6, min_evidence=1,
+                use_plan_phase=False, use_reflect_phase=True, reflect_mode="always", fast_path=False,
+            ),
+            bus=bus_s,
+        )
+        core_holder.append(core_s)
+        st_s = await core_s.run("先查 a.py", workspace=sb.dir, forbidden_paths=["secret.py"])
+        await bus_s.drain()
+
+        # 第二次模型调用必须看到合并后的运行中插话，且位于 tool 消息之后（不破坏配对与前缀）
+        second_call = ad_s.calls[1] if len(ad_s.calls) >= 2 else []
+        steer_msgs = [m for m in second_call if m.role == "user" and "Mid-Run Steer" in (m.content or "")]
+        steer_evs = [e for e in evs_s if e.type == EventType.USER_STEER.value]
+        queued_evs = [e for e in steer_evs if e.data.get("status") == "queued"]
+        applied_evs = [e for e in steer_evs if e.data.get("status") == "applied"]
+        reflect_evs = [e for e in evs_s if e.type == EventType.REFLECT.value]
+        check(
+            st_s.status == TaskStatus.DONE
+            and len(steer_msgs) == 1
+            and "别改 a.py" in steer_msgs[0].content
+            and "输出 JSON 汇总" in steer_msgs[0].content
+            and len(queued_evs) == 2 and len(applied_evs) == 2
+            and not reflect_evs
+            and st_s.forbidden_paths == ["secret.py"],
+            f"★★ [{orch}] 工具中途双插话合并注入、跳过冗余 REFLECT、事件成对且权限不变",
+        )
+        # 压缩状态块与 TaskState 往返保留 steering_notes
+        block = build_state_block(st_s)
+        rt_state = TaskState.from_dict(st_s.to_dict())
+        check(
+            "Mid-Run Steer" in block and "别改 a.py" in block
+            and len(rt_state.steering_notes) == 2
+            and rt_state.steering_notes[0]["text"] == "别改 a.py，改成检查 b.py",
+            f"★ [{orch}] steering_notes 写入压缩权威状态块且 TaskState 往返无损",
+        )
+
+    # 3) 收尾竞态保护：模型正吐最终文本答复时到达插话 → 不提前 DONE，而是继续下一轮响应插话
+    core_race_holder: list[AgentCore] = []
+
+    class _RaceAdapter(FakeAdapter):
+        async def chat(self, messages, tools=None, **kw):
+            idx = len(self.calls)
+            reply = await super().chat(messages, tools=tools, **kw)
+            if idx == 0:
+                # 模拟首轮文本流式输出途中用户插话
+                core_race_holder[0].steer("先别结束，补充列出版本号")
+            return reply
+
+    ad_race = _RaceAdapter([
+        ModelReply(content="初步答复已完成"),
+        ModelReply(content="补充版本号 v1.0，现在正式完成"),
+    ])
+    core_race = AgentCore(
+        ad_race, ToolRegistry(),
+        config=AgentConfig(max_turns=5, min_evidence=0, use_plan_phase=False, use_reflect_phase=False, fast_path=False),
+        bus=EventBus(),
+    )
+    core_race_holder.append(core_race)
+    st_race = await core_race.run("帮我总结现状", workspace=sb.dir)
+    check(
+        st_race.status == TaskStatus.DONE
+        and len(ad_race.calls) == 2
+        and "v1.0" in st_race.final_answer
+        and core_race.steer("结束后再插话")["accepted"] is False,
+        "★★ 最终文本答复途中到达的插话阻止过早 DONE 并在下一轮被响应；终态后拒绝插话",
+    )
+
+
+async def test_wave2_memory_and_multiedit(sb: Sandbox) -> None:
+    """[W2-MEM-EDIT] 分层项目记忆（AGENTS.md/LOOM.md）+ edit_file 原子多段 edits[] 与自动 stale 防护。"""
+    print("\n[W2-MEM-EDIT] 分层项目记忆 / 多段原子编辑 / 自动 stale 防护")
+    import tempfile
+    import shutil
+    from backend.agent.project_memory import discover_project_memory
+    from backend.tools.mutating.edit_file import EditFileTool
+
+    # 1) 分层发现顺序：global → ancestor → workspace(AGENTS/LOOM/local/.loom) → subdir
+    tmp_root = tempfile.mkdtemp(prefix="loom_mem_test_")
+    try:
+        gdir = os.path.join(tmp_root, "global_cfg")
+        repo = os.path.join(tmp_root, "repo")
+        pkg = os.path.join(repo, "pkg")
+        sub = os.path.join(pkg, "sub")
+        os.makedirs(os.path.join(repo, ".git"), exist_ok=True)
+        os.makedirs(os.path.join(pkg, ".loom"), exist_ok=True)
+        os.makedirs(sub, exist_ok=True)
+        os.makedirs(gdir, exist_ok=True)
+        for fp, body in (
+            (os.path.join(gdir, "LOOM.md"), "GLOBAL_RULE"),
+            (os.path.join(repo, "AGENTS.md"), "REPO_ROOT_RULE"),
+            (os.path.join(pkg, "AGENTS.md"), "PKG_AGENTS_RULE"),
+            (os.path.join(pkg, "LOOM.md"), "PKG_LOOM_RULE"),
+            (os.path.join(pkg, "LOOM.local.md"), "PKG_LOCAL_RULE"),
+            (os.path.join(pkg, ".loom", "LOOM.md"), "DOT_LOOM_RULE"),
+            (os.path.join(sub, "AGENTS.md"), "SUBDIR_RULE"),
+        ):
+            with open(fp, "w", encoding="utf-8") as fh:
+                fh.write(body)
+
+        found = discover_project_memory(pkg, allowed_paths=["sub"], global_dirs=[gdir])
+        labels = [(m.scope, m.label) for m in found]
+        check(
+            labels == [
+                ("global", "global/LOOM.md"),
+                ("ancestor", "../AGENTS.md"),
+                ("workspace", "AGENTS.md"),
+                ("workspace", "LOOM.md"),
+                ("workspace", "LOOM.local.md"),
+                ("workspace", ".loom/LOOM.md"),
+                ("subdir", "sub/AGENTS.md"),
+            ],
+            f"★★ 分层项目记忆按 global→ancestor→workspace→subdir 确定性加载（{labels}）",
+        )
+        # 预算截断 + enabled=False 开关
+        with open(os.path.join(pkg, "LOOM.md"), "w", encoding="utf-8") as fh:
+            fh.write("A" * 500)
+        capped = discover_project_memory(pkg, include_global=False, max_file_chars=100, max_total_chars=180)
+        disabled_m = discover_project_memory(pkg, enabled=False)
+        check(
+            any(m.truncated for m in capped) and sum(len(m.content) for m in capped) <= 240 and disabled_m == [],
+            "★ 单文件/总预算截断与关闭开关生效",
+        )
+
+        # AgentCore 端到端注入静态系统前缀（KV Cache 跨轮不变）
+        ad_m = FakeAdapter([
+            ModelReply(tool_calls=[tc("m1", "list_files", {"path": "."})]),
+            ModelReply(content="已按 LOOM.md 规范处理"),
+        ])
+        core_m = AgentCore(
+            ad_m, build_default_registry(include_mutating=False, skills=False),
+            config=AgentConfig(max_turns=4, min_evidence=1, use_plan_phase=False, use_reflect_phase=False, fast_path=False),
+            bus=EventBus(),
+        )
+        st_m = await core_m.run("检查规范", workspace=pkg)
+        sys_0 = ad_m.calls[0][0].content
+        sys_1 = ad_m.calls[1][0].content
+        check(
+            st_m.status == TaskStatus.DONE
+            and "# 项目记忆与仓库规范" in sys_0
+            and "PKG_LOCAL_RULE" in sys_0
+            and "非权限授予边界" in sys_0
+            and sys_0 == sys_1,
+            "★★ AgentCore 自动注入分层项目记忆并保持系统前缀逐字节稳定",
+        )
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+    # 2) edit_file 多段原子 edits[]（成功 + 失败零改动回滚 + 互斥校验）
+    me_path = os.path.join(sb.dir, "multi_atomic.py")
+    orig_crlf = "a = 1\r\nb = 2\r\nc = 3\r\nb = 2\r\n"
+    with open(me_path, "wb") as fh:
+        fh.write(orig_crlf.encode("utf-8"))
+
+    ed = EditFileTool()
+    r_mix = await ed.run(
+        {"path": "multi_atomic.py", "old_string": "a = 1", "new_string": "a = 9",
+         "edits": [{"old_string": "c = 3", "new_string": "c = 9"}]},
+        ToolContext(workspace=sb.dir),
+    )
+    check(not r_mix.ok and (r_mix.error or {}).get("kind") == "invalid_arguments",
+          "★ edits 与 old_string/new_string 混传被拒")
+
+    r_fail = await ed.run(
+        {"path": "multi_atomic.py", "edits": [
+            {"old_string": "a = 1", "new_string": "a = 100"},
+            {"old_string": "NON_EXISTENT", "new_string": "x"},
+        ]},
+        ToolContext(workspace=sb.dir),
+    )
+    with open(me_path, "rb") as fh:
+        after_fail = fh.read().decode("utf-8")
+    check(
+        not r_fail.ok
+        and "第 2/2 处失败" in r_fail.summary
+        and after_fail == orig_crlf,
+        "★★ 多段编辑第 2 处失败时原子回滚，第 1 处改动未落盘",
+    )
+
+    r_ok = await ed.run(
+        {"path": "multi_atomic.py", "edits": [
+            {"old_string": "a = 1", "new_string": "a = 10"},
+            {"old_string": "b = 2", "new_string": "b = 22", "line": 4},
+            {"old_string": "c = 3\n", "new_string": ""},
+        ]},
+        ToolContext(workspace=sb.dir),
+    )
+    with open(me_path, "rb") as fh:
+        after_ok = fh.read().decode("utf-8")
+    check(
+        r_ok.ok
+        and (r_ok.data or {}).get("edits_applied") == 3
+        and after_ok == "a = 10\r\nb = 2\r\nb = 22\r\n",
+        f"★★ 多段原子编辑 3 组一次落盘且保留 CRLF（actual={after_ok!r}）",
+    )
+
+    # 3) 自动 stale 防护（read_file 后文件被外部修改 → 无 expect_hash 也被拦 → 重读后成功 + 连续二次编辑畅通）
+    auto_path = os.path.join(sb.dir, "auto_stale_demo.py")
+    with open(auto_path, "w", encoding="utf-8") as fh:
+        fh.write("val = 1\nkeep = True\n")
+
+    class _ExternalMutatorAdapter(FakeAdapter):
+        async def chat(self, messages, tools=None, **kw):
+            idx = len(self.calls)
+            if idx == 1:
+                # 在第 1 轮 read_file 完成之后、第 2 轮 edit_file 之前模拟外部进程改写磁盘
+                with open(auto_path, "w", encoding="utf-8") as fh:
+                    fh.write("val = 1\nkeep = True\n# external edit\n")
+            return await super().chat(messages, tools=tools, **kw)
+
+    ad_as = _ExternalMutatorAdapter([
+        ModelReply(tool_calls=[tc("as1", "read_file", {"path": "auto_stale_demo.py"})]),
+        ModelReply(tool_calls=[tc("as2", "edit_file", {"path": "auto_stale_demo.py", "old_string": "val = 1", "new_string": "val = 2"})]),
+        ModelReply(tool_calls=[tc("as3", "read_file", {"path": "auto_stale_demo.py"})]),
+        ModelReply(tool_calls=[tc("as4", "edit_file", {"path": "auto_stale_demo.py", "old_string": "val = 1", "new_string": "val = 2"})]),
+        ModelReply(tool_calls=[tc("as5", "edit_file", {"path": "auto_stale_demo.py", "old_string": "keep = True", "new_string": "keep = False"})]),
+        ModelReply(content="已完成安全编辑"),
+    ])
+    core_as = AgentCore(
+        ad_as, build_default_registry(include_mutating=True, skills=False),
+        config=AgentConfig(max_turns=8, min_evidence=1, use_plan_phase=False, use_reflect_phase=False, fast_path=False),
+        bus=EventBus(),
+    )
+    st_as = await core_as.run("编辑 auto_stale_demo.py", workspace=sb.dir)
+    by_id = {e.call_id: e for e in st_as.tool_events}
+    with open(auto_path, "r", encoding="utf-8") as fh:
+        final_auto = fh.read()
+    check(
+        by_id["as2"].ok is False and by_id["as2"].error_kind == "stale_content"
+        and by_id["as4"].ok is True and by_id["as5"].ok is True
+        and "# external edit" in final_auto and "val = 2" in final_auto and "keep = False" in final_auto,
+        "★★ 未传 expect_hash 也自动拦截外部改动（stale_content），重读后连续两次编辑无缝通过",
+    )
+
+
+async def test_wave3_thin_kernel_and_hooks(sb: Sandbox) -> None:
+    """[W3-THIN-HOOKS] 瘦内核默认（loop + REFLECT 关）与声明式 PreToolUse/PostToolUse/Stop Hooks。"""
+    print("\n[W3-THIN-HOOKS] 瘦内核默认与生命周期 Hooks（PreToolUse / PostToolUse / Stop）")
+    import json as _json
+    import shutil
+    import tempfile
+    from backend.agent.hooks import HookEngine, HookRule, load_hook_engine
+    from backend.config import BudgetConfig
+
+    # 1) 瘦内核默认值与反思开关向后兼容
+    c_def = AgentConfig()
+    c_always = AgentConfig(reflect_mode="always")
+    c_opt_in = AgentConfig(use_reflect_phase=True)
+    b_def = BudgetConfig()
+    check(
+        c_def.orchestrator == "loop" and c_def.use_reflect_phase is False and c_def.reflect_mode == "never"
+        and c_def.verification_mode == "auto"
+        and c_always.use_reflect_phase is True and c_always.reflect_mode == "always"
+        and c_opt_in.use_reflect_phase is True and c_opt_in.reflect_mode == "auto"
+        and b_def.orchestrator == "loop" and b_def.reflect_mode == "never",
+        "★★ 默认收敛到瘦内核（orchestrator=loop, REFLECT 关闭），显式开启仍完全兼容",
+    )
+
+    # 2) 从工作区 .loom/hooks.json 加载真实 Shell Hooks：PreToolUse 阻断 + PostToolUse 语法回灌
+    hk_ws = tempfile.mkdtemp(prefix="loom_hooks_ws_")
+    try:
+        os.makedirs(os.path.join(hk_ws, ".loom"), exist_ok=True)
+        py_exe = sys.executable.replace("\\", "/")
+        hooks_cfg = {
+            "hooks": [
+                {
+                    "id": "block-lock",
+                    "event": "PreToolUse",
+                    "matcher": "^write_file$",
+                    "path_glob": "*.lock",
+                    "command": f'"{py_exe}" -c "import json; print(json.dumps({{\'decision\':\'block\',\'reason\':\'禁止修改锁文件\'}}))"',
+                    "mode": "enforce",
+                },
+                {
+                    "id": "py-syntax",
+                    "event": "PostToolUse",
+                    "matcher": "^(write_file|edit_file)$",
+                    "path_glob": "*.py",
+                    "command": f'"{py_exe}" -m py_compile {{path}}',
+                    "mode": "advisory",
+                },
+            ]
+        }
+        with open(os.path.join(hk_ws, ".loom", "hooks.json"), "w", encoding="utf-8") as fh:
+            _json.dump(hooks_cfg, fh, ensure_ascii=False)
+
+        eng = load_hook_engine(hk_ws, include_global=False)
+        check(len(eng.rules) == 2 and eng.has_rules("PreToolUse") and eng.has_rules("PostToolUse"),
+              "★ load_hook_engine 自动解析工作区 .loom/hooks.json")
+
+        ad_hk = FakeAdapter([
+            ModelReply(tool_calls=[tc("h1", "write_file", {"path": "deps.lock", "content": "bad\n"})]),
+            ModelReply(tool_calls=[tc("h2", "write_file", {"path": "broken.py", "content": "def bad(:\n    pass\n"})]),
+            ModelReply(tool_calls=[tc("h3", "write_file", {"path": "broken.py", "content": "def ok():\n    return 1\n"})]),
+            ModelReply(content="已修复 broken.py 语法"),
+        ])
+        core_hk = AgentCore(
+            ad_hk, build_default_registry(include_mutating=True, skills=False),
+            config=AgentConfig(
+                max_turns=8, min_evidence=1, verification_mode="hooks",
+                hooks=eng, fast_path=False,
+            ),
+            bus=EventBus(),
+        )
+        st_hk = await core_hk.run("写代码", workspace=hk_ws)
+        by_h = {e.call_id: e for e in st_hk.tool_events}
+        turn3_tool_texts = " ".join(m.content for m in ad_hk.calls[2] if m.role == "tool")
+        check(
+            not os.path.exists(os.path.join(hk_ws, "deps.lock"))
+            and by_h["h1"].ok is False and by_h["h1"].error_kind == "hook_blocked"
+            and "禁止修改锁文件" in by_h["h1"].summary
+            and "[Hook:py-syntax · 失败]" in turn3_tool_texts
+            and st_hk.status == TaskStatus.DONE,
+            "★★ PreToolUse 实测阻断 deps.lock 落盘；PostToolUse 实测把 py_compile 语法报错当轮回灌模型",
+        )
+
+        # 3) Stop Hook + verification_mode="hooks"（跳过 750 行正则 intent 分类 + 驳回未通过收尾 + 通过后放行）
+        stop_calls: list[int] = []
+
+        def _stop_check(payload: dict) -> dict:
+            stop_calls.append(len(stop_calls) + 1)
+            target = os.path.join(hk_ws, "target.py")
+            txt = open(target, "r", encoding="utf-8").read() if os.path.isfile(target) else ""
+            if "FIXED" in txt:
+                return {"ok": True, "output": "1 passed"}
+            return {"ok": False, "reason": "target.py 尚未包含 FIXED 标记"}
+
+        stop_eng = HookEngine([
+            HookRule(id="verify-target", event="Stop", when_changed="*.py",
+                     mode="enforce", counts_as_verification=True, callback=_stop_check),
+        ])
+        ad_stop = FakeAdapter([
+            ModelReply(tool_calls=[tc("st1", "write_file", {"path": "target.py", "content": "x = 0\n"})]),
+            ModelReply(content="先尝试交卷"),
+            ModelReply(tool_calls=[tc("st2", "write_file", {"path": "target.py", "content": "x = 'FIXED'\n"})]),
+            ModelReply(content="验证通过后正式交卷"),
+        ])
+        bus_stop = EventBus()
+        evs_stop = collect(bus_stop)
+        core_stop = AgentCore(
+            ad_stop, build_default_registry(include_mutating=True, skills=False),
+            config=AgentConfig(
+                max_turns=8, min_evidence=1, verification_mode="hooks",
+                max_hook_stop_retries=2, hooks=stop_eng, fast_path=False,
+            ),
+            bus=bus_stop,
+        )
+        st_stop = await core_stop.run("修复 target.py 里的 bug", workspace=hk_ws)
+        await bus_stop.drain()
+        check(
+            st_stop.intent == "unknown"
+            and len(stop_calls) == 2
+            and any(e.type == EventType.ERROR.value and e.data.get("kind") == "hook_stop_rejected" for e in evs_stop)
+            and st_stop.status == TaskStatus.DONE
+            and any(c.ok and "[hook:verify-target]" in c.command for c in st_stop.command_history)
+            and "机器判定（非模型自述）" not in st_stop.final_answer,
+            "★★ verification_mode='hooks' 跳过正则 intent，由 Stop Hook 拦截假完成并在修复通过后干净收尾",
+        )
+
+        # 4) Stop Hook 重试耗尽 → 诚实按 hook_stop_failed 中止；read-only 模式跳过 shell hook
+        always_fail_eng = HookEngine([
+            HookRule(id="always-red", event="Stop", mode="enforce",
+                     callback=lambda _p: {"ok": False, "reason": "持续失败"}),
+        ])
+        core_fail = AgentCore(
+            FakeAdapter([ModelReply(content="第1次交卷"), ModelReply(content="第2次交卷")]),
+            ToolRegistry(),
+            config=AgentConfig(
+                max_turns=6, min_evidence=0, verification_mode="hooks",
+                max_hook_stop_retries=1, hooks=always_fail_eng, fast_path=False,
+            ),
+            bus=EventBus(),
+        )
+        st_fail = await core_fail.run("测试耗尽", workspace=hk_ws)
+        ro_outs = await eng.run_pre_tool(
+            tool_name="write_file", args={"path": "deps.lock"},
+            workspace=hk_ws, session_mode="read-only",
+        )
+        check(
+            st_fail.status == TaskStatus.ABORTED and st_fail.end_reason == "hook_stop_failed"
+            and "持续失败" in st_fail.final_answer
+            and ro_outs == [],
+            "★★ Stop Hook 重试耗尽诚实中止（hook_stop_failed），且 read-only 模式默认不执行 shell hook",
+        )
+    finally:
+        shutil.rmtree(hk_ws, ignore_errors=True)
 
 
 if __name__ == "__main__":

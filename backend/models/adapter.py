@@ -316,6 +316,7 @@ class ModelReply:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     reasoning_tokens: int = 0
+    cached_tokens: int = 0
     duration_ms: int = 0
     raw_error: str = ""          # 供应商返回的错误原文（便于排查）
 
@@ -337,6 +338,7 @@ class ModelReply:
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "reasoning_tokens": self.reasoning_tokens,
+            "cached_tokens": self.cached_tokens,
             "duration_ms": self.duration_ms,
         }
 
@@ -392,6 +394,8 @@ class ModelAdapter:
 
     name: str = "abstract"
     model: str = ""
+    # 是否支持通过 `tools + tool_choice="none"` 在禁工具阶段保持 KV Prompt Cache 前缀稳定
+    supports_tool_choice_none: bool = False
 
     async def chat(
         self,
@@ -400,6 +404,7 @@ class ModelAdapter:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        tool_choice: str | None = None,
     ) -> ModelReply:
         raise NotImplementedError
 
@@ -410,6 +415,7 @@ class ModelAdapter:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        tool_choice: str | None = None,
     ) -> AsyncIterator[StreamDelta]:
         raise NotImplementedError
         yield  # pragma: no cover —— 让它成为 async generator
@@ -424,6 +430,7 @@ class ModelAdapter:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        tool_choice: str | None = None,
         on_delta: Any = None,
     ) -> ModelReply:
         """
@@ -443,7 +450,10 @@ class ModelAdapter:
         tool_calls: list[ToolCall] = []
         usage: dict[str, int] | None = None
 
-        async for d in self.chat_stream(messages, tools, temperature=temperature, max_tokens=max_tokens):
+        stream_kw: dict[str, Any] = {"temperature": temperature, "max_tokens": max_tokens}
+        if tool_choice is not None:
+            stream_kw["tool_choice"] = tool_choice
+        async for d in self.chat_stream(messages, tools, **stream_kw):
             # ★ usage 不进 on_delta：那个回调是给界面推 THINKING 的，
             #   把 token 数字塞过去会让界面多出一堆无意义片段。
             if d.kind == "usage":
@@ -474,6 +484,7 @@ class ModelAdapter:
             reply.prompt_tokens = int(usage.get("prompt", 0) or 0)
             reply.completion_tokens = int(usage.get("completion", 0) or 0)
             reply.reasoning_tokens = int(usage.get("reasoning", 0) or 0)
+            reply.cached_tokens = int(usage.get("cached", 0) or 0)
         return reply
 
     def spec(self) -> ToolSpec | None:  # 便于统一日志
@@ -553,4 +564,14 @@ class FakeAdapter(ModelAdapter):
                 await asyncio.sleep(0)
         for tc in reply.tool_calls:
             yield StreamDelta("tool_call", tool_call=tc)
+        if reply.prompt_tokens or reply.completion_tokens or reply.reasoning_tokens or reply.cached_tokens:
+            yield StreamDelta(
+                "usage",
+                usage={
+                    "prompt": reply.prompt_tokens,
+                    "completion": reply.completion_tokens,
+                    "reasoning": reply.reasoning_tokens,
+                    "cached": reply.cached_tokens,
+                },
+            )
         yield StreamDelta("done")

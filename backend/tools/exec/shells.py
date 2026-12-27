@@ -286,7 +286,7 @@ async def _run_acl_command(
     """
     from ...sandbox import acl  # 延迟导入：非 Windows 平台不该在 import 期炸
 
-    valid = (acl.READ_ONLY, acl.WORKSPACE_WRITE, acl.FULL_ACCESS)
+    valid = (acl.READ_ONLY, acl.WORKSPACE_WRITE, acl.FULL_ACCESS, acl.DESKTOP)
     if acl_mode not in valid:
         return _failed_shell_result(
             info, command, cwd, started,

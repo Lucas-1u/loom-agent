@@ -703,6 +703,7 @@ async def test_stats_agg(db: TmpDB) -> None:
                 {"task_id": tid, "id": next(eid), "seq": 2, "ts": ts + 1, "turn": 1,
                  "type": "llm.usage",
                  "data": {"prompt_tokens": pt, "completion_tokens": ct, "reasoning_tokens": 0,
+                          "cached_tokens": pt // 2,
                           # #52：墙钟分解所需字段
                           "duration_ms": 1000, "first_token_ms": 300}},
                 {"task_id": tid, "id": next(eid), "seq": 3, "ts": ts + 2, "turn": 1,
@@ -721,6 +722,8 @@ async def test_stats_agg(db: TmpDB) -> None:
         check(abs(t["success_rate"] - 0.667) < 0.01, f"★ 成功率 = 完成/总数（{t['success_rate']}）")
         check(t["prompt_tokens"] == 3500, f"★ token 汇总（{t['prompt_tokens']}）")
         check(t["completion_tokens"] == 700, f"输出 token 汇总（{t['completion_tokens']}）")
+        check(t["cached_tokens"] == 1750 and abs(t["cache_hit_rate"] - 0.5) < 0.01,
+              f"★★ KV 缓存命中汇总与命中率（cached={t['cached_tokens']}, rate={t['cache_hit_rate']}）")
         check(t["llm_calls"] == 3, "模型调用次数汇总")
 
         # ---- 墙钟分解（#52）----
@@ -2901,10 +2904,343 @@ async def test_projections(db: TmpDB) -> None:
     isolated.cleanup()
 
 
+async def test_p0_fixes(db: TmpDB) -> None:
+    """[P0] 分支前缀真实装载不覆盖 + 同会话多轮上下文衔接 + 工具描述一致性。"""
+    print("\n[P0] P0 止血回归（分支历史装载 / 同会话多轮衔接 / 工具描述）")
+    from backend.models.adapter import ModelReply
+    from backend.server.scheduler import TaskScheduler
+
+    s = db.store()
+    await s.init()
+    ws = tempfile.mkdtemp(prefix="loom_p0_")
+    try:
+        # ---- 1. P0-2：分支任务真实执行时模型收到前缀与放弃摘要，且库中 seq=1..N 不被覆盖 ----
+        await s.upsert_session(mk_session("s_p0_br", ws=ws))
+        await s.create_task({
+            "task_id": "p0_src", "session_id": "s_p0_br", "goal": "原方案 A",
+            "status": "done", "workspace": ws, "created_at": time.time(),
+            "result": "方案 A 失败",
+        })
+        await s.append_history("p0_src", [
+            {"seq": 1, "role": "assistant", "content": "先查配置文件",
+             "tool_calls_json": '[{"id":"c_p0","name":"read_file","arguments_raw":"{\\"path\\":\\"a.txt\\"}"}]'},
+            {"seq": 2, "role": "tool", "content": "旧观测结果 XYZ", "tool_call_id": "c_p0", "tool_name": "read_file"},
+            {"seq": 3, "role": "assistant", "content": "方案 A 触发了 ValueError，走不通"},
+        ])
+
+        br_adapter = FakeAdapter([
+            ModelReply(content="方案 A 因 ValueError 失败；配置文件关键字段为 XYZ。", model="fake-1"),
+            ModelReply(content="已避开 ValueError，采用方案 B 完成。", model="fake-1"),
+        ])
+        br_sch = TaskScheduler(
+            store=s, hub=EventHub(), adapter=br_adapter,
+            registry=build_default_registry(include_mutating=False, skills=False),
+            config=AgentConfig(min_evidence=0, use_plan_phase=False, use_reflect_phase=False, fast_path=False),
+        )
+        out = await br_sch.submit_branch(
+            source_task_id="p0_src", from_seq=2, goal="改走方案 B",
+            session_id="s_p0_br", workspace=ws, with_summary=True,
+        )
+        bid = out["task_id"]
+        rt = br_sch.runtime_of(bid)
+        check(rt is not None, "分支任务已启动 runtime")
+        if rt is not None:
+            await asyncio.wait_for(rt.finished.wait(), timeout=5.0)
+        # calls[0] 是生成被放弃路径摘要，calls[1] 是分支任务第 1 轮 ACT
+        check(len(br_adapter.calls) >= 2, f"★★ 分支任务完成真实模型调用（calls={len(br_adapter.calls)}）")
+        if len(br_adapter.calls) >= 2:
+            act_msgs = br_adapter.calls[1]
+            texts = [m.content for m in act_msgs]
+            idx_sum = next((i for i, t in enumerate(texts) if "被放弃路径" in t and "ValueError" in t), -1)
+            idx_old_goal = next((i for i, t in enumerate(texts) if "原方案 A" in t), -1)
+            idx_tool = next((i for i, t in enumerate(texts) if "旧观测结果 XYZ" in t), -1)
+            idx_new_goal = next((i for i, t in enumerate(texts) if t == "改走方案 B"), -1)
+            check(idx_sum > 0, f"★★ 分支首轮 ACT 收到放弃路径摘要（idx={idx_sum}）")
+            check(idx_old_goal > idx_sum, f"★★ 分支首轮 ACT 收到回溯原目标（idx={idx_old_goal}）")
+            check(idx_tool > idx_old_goal, f"★★ 分支首轮 ACT 收到截断前缀工具结果（idx={idx_tool}）")
+            check(idx_new_goal > idx_tool, f"★★ 新分支目标排在前缀之后保持时间顺序（idx={idx_new_goal} > {idx_tool}）")
+
+        final_hist = await s.load_history(bid)
+        check(
+            len(final_hist) == 5
+            and [h["seq"] for h in final_hist] == [1, 2, 3, 4, 5]
+            and "被放弃路径" in final_hist[0]["content"]
+            and "旧观测结果 XYZ" in final_hist[3]["content"]
+            and "采用方案 B 完成" in final_hist[4]["content"],
+            f"★★ 分支完成后 seq=1..4 原样保留未被覆盖，新答复追加在 seq=5（len={len(final_hist)}）",
+        )
+        await br_sch.shutdown()
+
+        # ---- 2. P0-3：同一 Session 多轮追问自动衔接前序对话，且排除内部子任务 ----
+        await s.upsert_session(mk_session("s_p0_mt", ws=ws))
+        mt_adapter = FakeAdapter([
+            ModelReply(content="记住暗号 42。", model="fake-1"),
+            ModelReply(content="刚才的暗号是 42。", model="fake-1"),
+        ])
+        mt_sch = TaskScheduler(
+            store=s, hub=EventHub(), adapter=mt_adapter,
+            registry=build_default_registry(include_mutating=False, skills=False),
+            config=AgentConfig(min_evidence=0, use_plan_phase=False, use_reflect_phase=False, fast_path=True),
+        )
+        t1 = await mt_sch.submit(session_id="s_p0_mt", goal="你好", workspace=ws)
+        rt1 = mt_sch.runtime_of(t1["task_id"])
+        if rt1 is not None:
+            await asyncio.wait_for(rt1.finished.wait(), timeout=5.0)
+        # 插入一条内部子任务，验证不会被误当成顶层用户对话拼进上下文
+        await s.create_task({
+            "task_id": "p0_sub_hidden", "session_id": "s_p0_mt",
+            "parent_task_id": t1["task_id"], "goal": "内部子任务隐私目标",
+            "status": "done", "workspace": ws, "created_at": time.time(),
+        })
+        await s.save_task("p0_sub_hidden", status="done", result="子任务内部输出")
+
+        t2 = await mt_sch.submit(session_id="s_p0_mt", goal="你好呀", workspace=ws)
+        rt2 = mt_sch.runtime_of(t2["task_id"])
+        if rt2 is not None:
+            await asyncio.wait_for(rt2.finished.wait(), timeout=5.0)
+        check(len(mt_adapter.calls) == 2, f"两轮任务各调 1 次模型（calls={len(mt_adapter.calls)}）")
+        if len(mt_adapter.calls) == 2:
+            c2 = mt_adapter.calls[1]
+            roles_contents = [(m.role, m.content) for m in c2[:4]]
+            check(
+                len(roles_contents) == 4
+                and roles_contents[0][0] == "system"
+                and roles_contents[1] == ("user", "你好")
+                and roles_contents[2] == ("assistant", "记住暗号 42。")
+                and roles_contents[3] == ("user", "你好呀"),
+                f"★★ 同 Session 第 2 轮自动按 KV 稳定前缀衔接第 1 轮对话（前4条={[r for r,_ in roles_contents]}）",
+            )
+            check(
+                all("内部子任务隐私目标" not in m.content for m in c2),
+                "★★ 内部子任务不会污染顶层会话上下文",
+            )
+        t2_hist = await s.load_history(t2["task_id"])
+        check(
+            len(t2_hist) == 1 and "刚才的暗号是 42" in t2_hist[0]["content"],
+            f"★ 同会话衔接不重复落库到新任务 task_history（len={len(t2_hist)}）",
+        )
+        await mt_sch.shutdown()
+
+        # ---- 3. P0-4：写/执行/派生工具描述不再与“无人工审批”矛盾 ----
+        from backend.agent.subtask import SubtaskSpawner
+        full_reg = build_default_registry(
+            include_mutating=True,
+            terminal=True,
+            spawner=SubtaskSpawner(store=s, adapter=FakeAdapter(), registry=None, config=AgentConfig()),
+            skills=False,
+        )
+        stale_hits = []
+        for name in ("write_file", "edit_file", "run_command", "terminal", "spawn_subtask", "spawn_parallel"):
+            tool = full_reg.get(name)
+            desc = getattr(tool, "description", "") or ""
+            for bad in ("需要用户批准", "本版本暂未提供", "不能绕过审批"):
+                if bad in desc:
+                    stale_hits.append(f"{name}:{bad}")
+        check(not stale_hits, f"★★ 工具 Schema 描述已与无审批策略对齐（残留={stale_hits}）")
+
+        # ---- 4. Wave 1：MCP 重启反注册旧工具/更新 Schema + read-only 剔除桌面工具 ----
+        from backend.mcp.client import DiscoveredTool
+        from backend.mcp.tool import McpTool
+
+        class _MutatingMcpMgr:
+            def __init__(self) -> None:
+                self._tools = [
+                    DiscoveredTool("sw", "old_tool", "old", {"type": "object", "properties": {}}),
+                    DiscoveredTool("sw", "keep_tool", "desc-v1", {"type": "object", "properties": {}}),
+                ]
+
+            def tools(self):
+                return list(self._tools)
+
+            def risk_for(self, server_id: str, tool: str):
+                from backend.agent.state import RiskLevel
+                return RiskLevel.READ
+
+            def status(self):
+                return {"enabled": True, "servers": [{"id": "sw", "state": "ready", "tools": [t.name for t in self._tools]}], "tools": len(self._tools)}
+
+        reg_w1 = build_default_registry(include_mutating=False, skills=False)
+        from backend.agent.state import RiskLevel as _RL
+        reg_w1.register(
+            McpTool(None, DiscoveredTool("agent_desktop", "desktop_snapshot", "snap", {"type": "object", "properties": {}}), risk=_RL.READ),  # type: ignore[arg-type]
+            group="mcp",
+        )
+        mgr_w1 = _MutatingMcpMgr()
+        sch_w1 = TaskScheduler(
+            store=s, hub=EventHub(), adapter=FakeAdapter(),
+            registry=reg_w1, config=AgentConfig(),
+            readonly_registry=reg_w1.readonly_view(),
+            no_desktop_registry=reg_w1.filter(names=[n for n in reg_w1.names if "desktop" not in n]),
+        )
+        sch_w1.refresh_mcp_tools(mgr_w1, server_id="sw")
+        check(
+            "mcp__sw__old_tool" in reg_w1.names
+            and "desc-v1" in (reg_w1.get("mcp__sw__keep_tool").description or ""),
+            "★ MCP 首次刷新注册 old_tool 与 keep_tool(v1)",
+        )
+        mgr_w1._tools = [
+            DiscoveredTool("sw", "keep_tool", "desc-v2", {"type": "object", "properties": {}}),
+            DiscoveredTool("sw", "new_tool", "new", {"type": "object", "properties": {}}),
+        ]
+        rep_w1 = sch_w1.refresh_mcp_tools(mgr_w1, server_id="sw")
+        check(
+            "mcp__sw__old_tool" not in reg_w1.names
+            and "mcp__sw__old_tool" not in sch_w1._readonly_registry.names
+            and "mcp__sw__new_tool" in reg_w1.names
+            and "desc-v2" in (reg_w1.get("mcp__sw__keep_tool").description or "")
+            and "mcp__sw__old_tool" in rep_w1.get("unregistered", []),
+            "★★ MCP 重启刷新先反注册旧工具、删除已移除工具并更新变更 Schema",
+        )
+        sch_w1._mode_of["t_ro_check"] = "read-only"
+        r_ro_check = sch_w1._registry_for("t_ro_check")
+        sch_w1._mode_of["t_desk_check"] = "desktop"
+        r_desk_check = sch_w1._registry_for("t_desk_check")
+        check(
+            "mcp__agent_desktop__desktop_snapshot" not in r_ro_check.names
+            and "mcp__agent_desktop__desktop_snapshot" in r_desk_check.names
+            and "mcp__sw__new_tool" in r_ro_check.names,
+            "★★ read-only 会话不再泄漏 agent_desktop 只读桌面工具，desktop 模式正常保留",
+        )
+    finally:
+        await s.close()
+        shutil.rmtree(ws, ignore_errors=True)
+
+
+async def test_wave2_steering_server(db: TmpDB) -> None:
+    """[W2-STEER] 服务端 POST /api/tasks/{id}/steer：运行中注入、排队暂存、400/404/409 与消息回显。"""
+    print("\n[W2-STEER] 服务端运行中插话 API / 排队暂存 / 会话消息还原")
+    from fastapi.testclient import TestClient
+    from backend.agent.state import RiskLevel
+    from backend.models.adapter import ModelReply, ToolCall
+    from backend.server.app import create_app
+    from backend.tools.base import Tool, ToolContext, ToolResult
+    from backend.tools.registry import ToolRegistry
+
+    s = db.store()
+    await s.init()
+    ws = tempfile.mkdtemp(prefix="loom_w2_steer_")
+    try:
+        # ---- 1. HTTP 端到端：运行中插话 → 模型第 2 轮收到 → /messages 还原带 kind=steer ----
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class _GateTool(Tool):
+            name = "gate_wait"
+            description = "wait for steer"
+            risk = RiskLevel.READ
+            parameters = {"type": "object", "properties": {}}
+
+            async def run(self, args: dict, ctx: ToolContext) -> ToolResult:
+                entered.set()
+                await asyncio.wait_for(release.wait(), timeout=5.0)
+                return ToolResult.success("gate_wait", "gate-ok")
+
+        reg = ToolRegistry()
+        reg.register(_GateTool(), group="readonly")
+        ad = FakeAdapter([
+            ModelReply(tool_calls=[ToolCall(id="g1", name="gate_wait", arguments={}, arguments_raw="{}")]),
+            ModelReply(content="已按插话要求完成"),
+        ])
+        hub = EventHub()
+        sch = TaskScheduler(
+            store=s, hub=hub, adapter=ad, registry=reg,
+            config=AgentConfig(max_turns=6, min_evidence=1, use_plan_phase=False, use_reflect_phase=False, fast_path=False),
+            max_global=2,
+        )
+        await s.upsert_session(mk_session("s_w2", ws=ws))
+        snap = await sch.submit(session_id="s_w2", goal="原任务目标", workspace=ws)
+        tid = snap["task_id"]
+        await asyncio.wait_for(entered.wait(), timeout=3.0)
+
+        res_steer = await sch.steer(tid, "请改用中文简短总结")
+        release.set()
+        await asyncio.wait_for(sch._runtimes[tid].finished.wait(), timeout=5.0)
+
+        ev_list = [r["event"] for r in hub.buffered_for_task(tid)]
+        steer_evs = [e for e in ev_list if e["type"] == "user.steer"]
+        second_prompt = " ".join((m.content or "") for m in (ad.calls[1] if len(ad.calls) >= 2 else []))
+        check(
+            res_steer.get("accepted") is True
+            and "请改用中文简短总结" in second_prompt
+            and any(e["data"].get("status") == "queued" for e in steer_evs)
+            and any(e["data"].get("status") == "applied" for e in steer_evs),
+            "★★ 调度器 steer() 实时注入运行中任务、模型下轮可读且广播 queued/applied 事件",
+        )
+
+        # HTTP 端点校验：400 空内容 / 404 不存在 / 409 已终态 / /messages 持久化还原 kind=steer
+        app = create_app(store=s, hub=hub, scheduler=sch)
+        client = TestClient(app)
+        r400 = client.post(f"/api/tasks/{tid}/steer", json={"message": "   "})
+        r404 = client.post("/api/tasks/nonexistent_task/steer", json={"message": "hi"})
+        r409 = client.post(f"/api/tasks/{tid}/steer", json={"message": "太晚了"})
+        msgs_resp = client.get("/api/sessions/s_w2/messages").json()["messages"]
+        steer_bubbles = [m for m in msgs_resp if m.get("kind") == "steer"]
+        check(
+            r400.status_code == 400
+            and r404.status_code == 404
+            and r409.status_code == 409
+            and len(steer_bubbles) == 1
+            and steer_bubbles[0]["content"] == "请改用中文简短总结"
+            and steer_bubbles[0]["message_id"] == f"m_{tid}_steer_{res_steer['steer_id']}",
+            "★★ /api/tasks/{id}/steer 状态码（400/404/409）准确，/messages 刷新后精确还原插话气泡",
+        )
+
+        # ---- 2. 排队中任务暂存插话，启动首轮前自动送达 ----
+        g2_in, g2_rel = asyncio.Event(), asyncio.Event()
+
+        class _GateTool2(Tool):
+            name = "gate_wait2"
+            description = "block slot"
+            risk = RiskLevel.READ
+            parameters = {"type": "object", "properties": {}}
+
+            async def run(self, args: dict, ctx: ToolContext) -> ToolResult:
+                g2_in.set()
+                await asyncio.wait_for(g2_rel.wait(), timeout=5.0)
+                return ToolResult.success("gate_wait2", "ok")
+
+        reg2 = ToolRegistry()
+        reg2.register(_GateTool2(), group="readonly")
+        ad_q = FakeAdapter([
+            ModelReply(tool_calls=[ToolCall(id="q1", name="gate_wait2", arguments={}, arguments_raw="{}")]),
+            ModelReply(content="任务1完成"),
+            ModelReply(content="任务2已读到排队插话"),
+        ])
+        sch_q = TaskScheduler(
+            store=s, hub=EventHub(), adapter=ad_q, registry=reg2,
+            config=AgentConfig(max_turns=4, min_evidence=0, use_plan_phase=False, use_reflect_phase=False, fast_path=False),
+            max_global=1,
+        )
+        t1 = (await sch_q.submit(session_id="s_w2", goal="占槽任务", workspace=ws))["task_id"]
+        await asyncio.wait_for(g2_in.wait(), timeout=3.0)
+        t2 = (await sch_q.submit(session_id="s_w2", goal="排队任务", workspace=ws))["task_id"]
+        q_res = await sch_q.steer(t2, "启动前先记住这个约束")
+        g2_rel.set()
+        await asyncio.wait_for(sch_q._runtimes[t1].finished.wait(), timeout=5.0)
+        for _ in range(50):
+            if t2 in sch_q._runtimes:
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.wait_for(sch_q._runtimes[t2].finished.wait(), timeout=5.0)
+        last_call_text = " ".join((m.content or "") for m in ad_q.calls[-1])
+        check(
+            q_res.get("accepted") is True and q_res.get("state") == "queued"
+            and "启动前先记住这个约束" in last_call_text,
+            "★★ 排队中任务暂存插话在启动首轮前自动送达模型",
+        )
+        await sch.shutdown()
+        await sch_q.shutdown()
+    finally:
+        await s.close()
+        shutil.rmtree(ws, ignore_errors=True)
+
+
 async def test_m1(db: TmpDB) -> None:
     await test_branches(db)
     await test_branch_summaries(db)
     await test_task_history(db)
+    await test_p0_fixes(db)
+    await test_wave2_steering_server(db)
 
 
 if __name__ == "__main__":

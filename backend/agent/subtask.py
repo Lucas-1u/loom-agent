@@ -58,6 +58,8 @@ class SubtaskResult:
     changes: list[dict[str, Any]] = field(default_factory=list)
     turn: int = 0
     engine: str = ""
+    session_mode: str = ""
+    usage: dict[str, int] = field(default_factory=dict)
     error: str = ""
     timed_out: bool = False
     cancelled: bool = False
@@ -68,7 +70,7 @@ class SubtaskResult:
         return self.status == "done"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "task_id": self.task_id,
             "status": self.status,
             "end_reason": self.end_reason,
@@ -83,6 +85,11 @@ class SubtaskResult:
             "timed_out": self.timed_out,
             "cancelled": self.cancelled,
         }
+        if self.session_mode:
+            out["session_mode"] = self.session_mode
+        if self.usage:
+            out["usage"] = dict(self.usage)
+        return out
 
 
 @dataclass
@@ -96,6 +103,7 @@ class ParallelSpawnResult:
     rejected_count: int = 0
     timed_out_count: int = 0
     cancelled_count: int = 0
+    total_usage: dict[str, int] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -103,7 +111,7 @@ class ParallelSpawnResult:
         return self.done_count == self.total and self.total > 0
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "results": [r.to_dict() for r in self.results],
             "total": self.total,
             "done_count": self.done_count,
@@ -112,6 +120,9 @@ class ParallelSpawnResult:
             "timed_out_count": self.timed_out_count,
             "cancelled_count": self.cancelled_count,
         }
+        if self.total_usage:
+            out["total_usage"] = dict(self.total_usage)
+        return out
 
 
 class SubtaskSpawner:
@@ -190,35 +201,41 @@ class SubtaskSpawner:
                             type(exc).__name__, exc)
         return self.adapter
 
-    def _resolve_registry(self, *, registry: Any = None, session_mode: str = "") -> Any:
+    def _resolve_registry(
+        self,
+        *,
+        registry: Any = None,
+        session_mode: str = "",
+        read_only: bool = False,
+    ) -> Any:
         """
         解析子任务应使用的注册表，防止子任务越过父任务权限模式或工具开关。
-
-        优先级：显式传入父任务注册表 > registry_factory(session_mode) > 本地兜底筛选 > self.registry。
+        当 `read_only=True` 或 `session_mode == "read-only"` 时，进一步强制收窄为只读无桌面视图。
         """
-        if registry is not None:
-            return registry
-        mode = (session_mode or "").strip().lower()
-        if self.registry_factory is not None and mode:
-            try:
-                resolved = self.registry_factory(mode)
-                if resolved is not None:
-                    return resolved
-            except Exception as exc:  # noqa: BLE001
-                log.warning("子任务按模式 %s 获取注册表失败，回退兜底筛选：%s: %s",
-                            mode, type(exc).__name__, exc)
-        if self.registry is None:
+        mode = "read-only" if read_only else (session_mode or "").strip().lower()
+        base = registry
+        if base is None:
+            if self.registry_factory is not None and mode:
+                try:
+                    base = self.registry_factory(mode)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("子任务按模式 %s 获取注册表失败，回退兜底筛选：%s: %s",
+                                mode, type(exc).__name__, exc)
+            if base is None:
+                base = self.registry
+        if base is None:
             return None
-        if mode == "read-only" and hasattr(self.registry, "readonly_view"):
-            return self.registry.readonly_view()
+        if mode == "read-only":
+            ro = base.readonly_view() if hasattr(base, "readonly_view") else base
+            desk = [n for n in getattr(ro, "names", []) if "desktop" in n]
+            if desk and hasattr(ro, "without"):
+                ro = ro.without(*desk)
+            return ro
         if mode in ("workspace-write", "full-access"):
-            desktop_names = [n for n in getattr(self.registry, "names", []) if "desktop" in n]
-            if desktop_names and hasattr(self.registry, "without"):
-                reg = self.registry
-                for name in desktop_names:
-                    reg = reg.without(name)
-                return reg
-        return self.registry
+            desktop_names = [n for n in getattr(base, "names", []) if "desktop" in n]
+            if desktop_names and hasattr(base, "without"):
+                return base.without(*desktop_names)
+        return base
 
     def _reject(self, reason: str) -> SubtaskResult:
         return SubtaskResult(status="rejected", end_reason="spawn_rejected", error=reason)
@@ -235,6 +252,9 @@ class SubtaskSpawner:
         session_mode: str = "",
         registry: Any = None,
         cancel_event: Any = None,
+        read_only: bool = False,
+        max_turns: int | None = None,
+        max_tool_calls: int | None = None,
     ) -> SubtaskResult:
         from ..events import EventBus
         from ..agent.core import AgentCore, AgentConfig
@@ -265,8 +285,11 @@ class SubtaskSpawner:
         session_id = parent.get("session_id") or self.session_id
         child_id = new_task_id()
         parent_model = str(parent.get("model") or "")
+        effective_mode = "read-only" if (read_only or (session_mode or "").strip().lower() == "read-only") else session_mode
         child_adapter = self._resolve_adapter(parent_model)
-        child_registry = self._resolve_registry(registry=registry, session_mode=session_mode)
+        child_registry = self._resolve_registry(
+            registry=registry, session_mode=effective_mode, read_only=bool(read_only),
+        )
 
         # ---- ② 落库（parent_task_id 在这里写死，不是事后补）-------------
         await self.store.create_task({
@@ -298,13 +321,16 @@ class SubtaskSpawner:
                 child_main_vision = bool(self.main_vision_provider())
             except Exception:  # noqa: BLE001
                 pass
+        cap_turns = min(self.child_max_turns, getattr(self.config, "max_turns", 20))
+        cap_tools = min(self.child_max_tool_calls, getattr(self.config, "max_tool_calls", 40))
+        explicit_quota = (max_turns is not None) or (max_tool_calls is not None)
+        eff_turns = max(1, min(cap_turns, int(max_turns))) if max_turns is not None else cap_turns
+        eff_tools = max(1, min(cap_tools, int(max_tool_calls))) if max_tool_calls is not None else cap_tools
         child_cfg = AgentConfig(
-            max_turns=min(self.child_max_turns, getattr(self.config, "max_turns", 20)),
+            max_turns=eff_turns,
             max_seconds=min(self.child_max_seconds, getattr(self.config, "max_seconds", 300.0)),
-            max_tool_calls=min(self.child_max_tool_calls, getattr(self.config, "max_tool_calls", 40)),
+            max_tool_calls=eff_tools,
             min_evidence=getattr(self.config, "min_evidence", 1),
-            # ★ 子任务默认不再自己规划/反思：父任务已经做过拆解，
-            #   子任务应该"直奔目标 + 拿证据"，省下的轮次留给工具与验证。
             use_plan_phase=self.child_use_plan_phase,
             use_reflect_phase=False,
             approval_timeout_s=self.approval_timeout_s,
@@ -315,9 +341,9 @@ class SubtaskSpawner:
             image_keep_recent=getattr(self.config, "image_keep_recent", 24),
             main_vision=child_main_vision,
             budget_extend_turns=getattr(self.config, "budget_extend_turns", 10),
-            budget_extend_enabled=getattr(self.config, "budget_extend_enabled", True),
-            # ★ 引擎与父任务一致（M4.3 起默认 graph；显式 legacy 时也跟着 legacy）
-            orchestrator=getattr(self.config, "orchestrator", "graph"),
+            budget_extend_enabled=False if explicit_quota else getattr(self.config, "budget_extend_enabled", True),
+            orchestrator=getattr(self.config, "orchestrator", "loop"),
+            verification_mode=getattr(self.config, "verification_mode", "auto"),
             rag_auto=getattr(self.config, "rag_auto", True),
         )
         child_history_sink = (
@@ -335,11 +361,11 @@ class SubtaskSpawner:
 
         # ---- ⑤ 串行执行 + 超时 / 取消联动 -----------------------------
         started = time.time()
-        result = SubtaskResult(task_id=child_id, engine=child_cfg.orchestrator)
+        result = SubtaskResult(task_id=child_id, engine=child_cfg.orchestrator, session_mode=effective_mode)
         runner = asyncio.create_task(
             core.run(goal, workspace=workspace, task_id=child_id,
                      allowed_paths=allowed_paths, forbidden_paths=forbidden_paths,
-                     session_mode=session_mode)
+                     session_mode=effective_mode)
         )
         cancel_waiter = None
         if cancel_event is not None:
@@ -393,6 +419,14 @@ class SubtaskSpawner:
             result.summary = (state.final_answer or "")[:2000]
             result.turn = state.turn
             result.engine = getattr(state, "engine", "") or child_cfg.orchestrator
+            result.session_mode = getattr(state, "session_mode", "") or effective_mode
+            result.usage = {
+                "prompt_tokens": int(getattr(state, "prompt_tokens", 0) or 0),
+                "completion_tokens": int(getattr(state, "completion_tokens", 0) or 0),
+                "reasoning_tokens": int(getattr(state, "reasoning_tokens", 0) or 0),
+                "cached_tokens": int(getattr(core, "_total_cached_tokens", 0) or 0),
+                "llm_calls": int(getattr(state, "llm_calls", 0) or 0),
+            }
             result.tools = [
                 {"tool": e.tool, "ok": e.ok, "summary": e.summary} for e in state.tool_events
             ]
@@ -435,6 +469,9 @@ class SubtaskSpawner:
         session_mode: str = "",
         registry: Any = None,
         cancel_event: Any = None,
+        read_only: bool = False,
+        max_turns: int | None = None,
+        max_tool_calls: int | None = None,
     ) -> ParallelSpawnResult:
         """
         并行派生多个子任务（P1-#42，对齐 DSH dsh-subagent-spawn-in-process）。
@@ -483,6 +520,9 @@ class SubtaskSpawner:
                     session_mode=session_mode,
                     registry=registry,
                     cancel_event=cancel_event,
+                    read_only=read_only,
+                    max_turns=max_turns,
+                    max_tool_calls=max_tool_calls,
                 )
             )
             tasks.append(task)
@@ -490,14 +530,20 @@ class SubtaskSpawner:
         # 等待所有完成
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        # 组装聚合结果
+        # 组装聚合结果与子任务汇总 token/cache 用量
         parallel = ParallelSpawnResult(total=len(goals))
+        agg = {
+            "prompt_tokens": 0, "completion_tokens": 0,
+            "reasoning_tokens": 0, "cached_tokens": 0, "llm_calls": 0,
+        }
         for r in results:
             if isinstance(r, Exception):
                 parallel.results.append(SubtaskResult(status="failed", error=str(r)))
                 parallel.aborted_count += 1
             else:
                 parallel.results.append(r)
+                for uk in agg:
+                    agg[uk] += int((r.usage or {}).get(uk, 0) or 0)
                 if r.status == "done":
                     parallel.done_count += 1
                 elif r.status == "rejected":
@@ -508,6 +554,8 @@ class SubtaskSpawner:
                     parallel.cancelled_count += 1
                 else:
                     parallel.aborted_count += 1
+        if any(agg.values()):
+            parallel.total_usage = agg
 
         # 添加被拒绝的（数量超限）
         for goal in rejected:

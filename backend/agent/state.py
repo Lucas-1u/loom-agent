@@ -766,8 +766,8 @@ class TaskState:
     history_persist_errors: int = 0
     # Graph 引擎的节点轨迹（验收"确实经过节点和边"用）
     graph_trace: list[str] = field(default_factory=list)
-    # 实际使用的编排引擎标识（graph | legacy）；run() 会按配置写入
-    engine: str = "graph"
+    # 实际使用的编排引擎标识（loop | legacy | graph）；run() 会按配置写入
+    engine: str = "loop"
     # ---- 步骤 6：权限模式 --------------------------------------------------
     # read-only | workspace-write | full-access
     # ★ 这是**环境配置**，不是 Policy 关卡（见 docs/22 §4.2）：
@@ -831,6 +831,8 @@ class TaskState:
     # ---- 长任务持久化进度锚点（Todo + Milestones，跨压缩/断点保留）---------
     todos: list[TodoItem] = field(default_factory=list)
     progress_notes: list[str] = field(default_factory=list)
+    # ---- Wave 2：运行中插话纠偏记录（跨压缩/刷新保留）---------------------
+    steering_notes: list[dict[str, Any]] = field(default_factory=list)
 
     # ---- 预算与计数 --------------------------------------------------------
     budgets: Budgets = field(default_factory=Budgets)
@@ -949,11 +951,23 @@ class TaskState:
             return None
 
         target = ToolEvent(call_id="", tool=tool, args=args).fingerprint
-        for ev in reversed(self.tool_events):
+        events = self.tool_events
+        for pos in range(len(events) - 1, -1, -1):
+            ev = events[pos]
             if ev.fingerprint != target:
                 continue
             if ev.ok:
                 return None       # 最近一次同调用是成功的 → 不算「撞墙」
+            # 自动 stale_content 在用户/模型重新 read_file 刷新缓存后不再是确定性失败
+            if ev.error_kind == "stale_content" and not args.get("expect_hash"):
+                p_norm = str(args.get("path") or "").replace("\\", "/").lstrip("./").lower()
+                reread = any(
+                    later.ok and later.tool == "read_file"
+                    and str(later.args.get("path") or "").replace("\\", "/").lstrip("./").lower() == p_norm
+                    for later in events[pos + 1:]
+                )
+                if reread:
+                    return None
             # 不可重试的失败 = 确定性失败
             if ev.error_kind and ev.error_kind not in {
                 "not_found", "not_a_file", "not_a_dir",
@@ -1276,6 +1290,7 @@ class TaskState:
             "change_records": [c.to_dict() for c in self.change_records],
             "todos": [t.to_dict() for t in self.todos],
             "progress_notes": list(self.progress_notes),
+            "steering_notes": list(self.steering_notes),
             "budgets": self.budgets.to_dict(),
             "consecutive_errors": self.consecutive_errors,
             "final_answer": self.final_answer,
@@ -1321,7 +1336,7 @@ class TaskState:
             risk_review_retries=_as_int(data.get("risk_review_retries")),
             history_persist_errors=_as_int(data.get("history_persist_errors")),
             graph_trace=[str(x) for x in (data.get("graph_trace") or [])],
-            engine=str(data.get("engine") or "graph"),
+            engine=str(data.get("engine") or "loop"),
             session_mode=str(data.get("session_mode") or "workspace-write"),
             budget_extended=bool(data.get("budget_extended", False)),
             budget_extensions_used=_as_int(
@@ -1376,6 +1391,12 @@ class TaskState:
             if str(x.get("content") or "").strip()
         ]
         st.progress_notes = [str(x) for x in (data.get("progress_notes") or []) if str(x).strip()]
+        raw_steers = data.get("steering_notes") or []
+        st.steering_notes = [
+            dict(x) if isinstance(x, dict) else {"id": "", "text": str(x), "turn": 0, "ts": 0.0}
+            for x in raw_steers
+            if (isinstance(x, dict) and str(x.get("text") or "").strip()) or (isinstance(x, str) and x.strip())
+        ]
         reloop = data.get("reflect_reloop")
         if isinstance(reloop, dict):
             st.reflect_streak = int(reloop.get("streak") or 0)

@@ -36,7 +36,7 @@ class SpawnSubtaskTool(Tool):
         "适合把一件可以独立验收的事（例如：读某个目录并汇报、改一个小地方并跑测试）交给子 Agent。"
         "返回内容包含子任务 ID、终态、结果摘要、以及**证据**（命令退出码、文件改动、证据等级）——"
         "请依据证据判断是否采纳，不要因为子任务自称完成就相信。"
-        "约束：串行执行；每层任务的子任务数量与派生层级都有上限；子任务不能绕过审批与预算。"
+        "约束：串行执行；每层任务的子任务数量与派生层级都有上限；子任务强制继承父任务的权限模式、路径约束与预算限制。"
     )
     parameters = {
         "type": "object",
@@ -49,6 +49,18 @@ class SpawnSubtaskTool(Tool):
                 "type": "array",
                 "items": {"type": "string"},
                 "description": "（可选）进一步收窄子任务可写的路径；不传则继承父任务的约束。",
+            },
+            "read_only": {
+                "type": "boolean",
+                "description": "（可选）设为 true 时以严格只读隔离模式派生探索子代理（只注册只读工具，不可写文件或执行命令）。",
+            },
+            "max_turns": {
+                "type": "integer",
+                "description": "（可选）收窄子任务最大轮次配额（不能超过父任务与全局子任务上限）。",
+            },
+            "max_tool_calls": {
+                "type": "integer",
+                "description": "（可选）收窄子任务最大工具调用次数配额（不能超过父任务与全局子任务上限）。",
             },
         },
         "required": ["goal"],
@@ -99,6 +111,8 @@ class SpawnSubtaskTool(Tool):
                 effective_allowed = req_allowed or parent_allowed
             effective_forbidden = list(ctx.forbidden_paths) if ctx.forbidden_paths else None
 
+            req_max_turns = args.get("max_turns")
+            req_max_tools = args.get("max_tool_calls")
             result = await spawner.spawn(
                 goal=goal,
                 parent_task_id=ctx.task_id,
@@ -108,6 +122,9 @@ class SpawnSubtaskTool(Tool):
                 session_mode=getattr(ctx, "session_mode", ""),
                 registry=getattr(ctx, "registry", None),
                 cancel_event=getattr(ctx, "cancel_event", None),
+                read_only=bool(args.get("read_only", False)),
+                max_turns=int(req_max_turns) if isinstance(req_max_turns, int) and not isinstance(req_max_turns, bool) else None,
+                max_tool_calls=int(req_max_tools) if isinstance(req_max_tools, int) and not isinstance(req_max_tools, bool) else None,
             )
             data = result.to_dict()
 
