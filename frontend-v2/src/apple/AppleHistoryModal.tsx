@@ -1,6 +1,6 @@
 import { Button, Input, Modal, SegmentedControl, Spinner } from "glisse";
 import { Download, Folder, Search } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import { useAtelier } from "../store/useAtelierStore";
 import type { HistoryItem } from "../types/protocol";
 import { formatCompactNumber, formatRelativeTime, workspaceBasename } from "../utils/format";
@@ -56,13 +56,18 @@ export function AppleHistoryModal({ open, onOpenChange }: AppleHistoryModalProps
   };
 
   return (
-    <Modal open={open} onOpenChange={onOpenChange} size="sm">
+    <Modal
+      open={open}
+      onOpenChange={onOpenChange}
+      size="sm"
+      style={{ "--lg-modal-width": "600px" } as CSSProperties}
+    >
       <Modal.Header>
         <Modal.Title>跨会话历史检索</Modal.Title>
         <Modal.Close />
       </Modal.Header>
       <Modal.Body>
-        <div className="space-y-3.5" style={{ minWidth: "min(520px, 82vw)" }}>
+        <div className="space-y-3.5 w-full">
           <Input
             aria-label="搜索历史任务"
             icon={<Search />}

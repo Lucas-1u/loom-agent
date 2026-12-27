@@ -37,6 +37,8 @@ const mergeMod = await loadTs("src/utils/mergeThinking.ts", "mergeThinking.mjs")
 const telMod = await loadTs("src/utils/telemetry.ts", "telemetry.mjs");
 const fmtMod = await loadTs("src/utils/format.ts", "format.mjs");
 const redMod = await loadTs("src/store/atelierReducer.ts", "atelierReducer.mjs");
+const stlMod = await loadTs("src/utils/stlParser.ts", "stlParser.mjs");
+const govMod = await loadTs("src/data/demoGovernance.ts", "demoGovernance.mjs");
 
 console.log("\n[1] Backend <-> Frontend 26 EventType Contract");
 await test("protocol.ts declares every backend EventType without drift", () => {
@@ -143,6 +145,39 @@ await test("deduplicates seq and steer bubbles, tracks approval status, and rese
 
   s = redMod.atelierReducer(s, { type: "SELECT_SESSION", sessionId: "s2" });
   assert.equal(s.inspectedTaskId, null);
+});
+
+console.log("\n[5] Domain Artifact 3D STL/OBJ Parser");
+await test("parses ASCII STL, OBJ, and builds procedural DN80 flange mesh accurately", () => {
+  const ascii = "solid tri\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 10 0 0\nvertex 0 20 0\nendloop\nendfacet\nendsolid tri\n";
+  const m1 = stlMod.parseStlBuffer(new TextEncoder().encode(ascii).buffer);
+  assert.equal(m1.triangles.length, 1);
+  assert.equal(m1.size.x, 10);
+  assert.equal(m1.size.y, 20);
+
+  const obj = "v 0 0 0\nv 5 0 0\nv 5 5 0\nv 0 5 0\nf 1 2 3 4\n";
+  const m2 = stlMod.parseObjText(obj);
+  assert.equal(m2.triangles.length, 2);
+
+  const flange = stlMod.buildDemoFlangeMesh();
+  assert.ok(flange.triangles.length > 400);
+  assert.ok(Math.abs(flange.size.x - 200) < 1);
+  assert.ok(Math.abs(flange.size.z - 42) < 1);
+});
+
+console.log("\n[6] Capability Guard & Domain Verifier Governance Contract");
+await test("demoGovernance covers all 4 tiers, 3 deterministic verifiers, and approval envelope builder", () => {
+  const { DEMO_GOVERNANCE, DEMO_VERIFY_RESULT, buildDemoApprovalEnvelope } = govMod;
+  const tiers = new Set(DEMO_GOVERNANCE.capabilities.rules.map((r) => r.tier));
+  assert.deepEqual([...tiers].sort(), ["not_implemented", "pilot", "reference_only", "verified"]);
+  assert.equal(DEMO_GOVERNANCE.verifiers.count, 3);
+  assert.equal(DEMO_VERIFY_RESULT.ok, true);
+  assert.equal(DEMO_VERIFY_RESULT.passed, 3);
+
+  const pilotRule = DEMO_GOVERNANCE.capabilities.rules.find((r) => r.tier === "pilot");
+  const envApproval = buildDemoApprovalEnvelope("s1", "t1", pilotRule);
+  assert.equal(envApproval.event.type, "approval.request");
+  assert.ok(String(envApproval.event.data.action).includes("pilot"));
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed`);

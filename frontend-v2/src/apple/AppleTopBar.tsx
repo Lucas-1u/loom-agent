@@ -1,14 +1,16 @@
 import { Button, Input, Modal, Toolbar, ToolbarTitle } from "glisse";
-import { Download, FolderLock, GitBranch, History, PanelRight, Pencil, Play } from "lucide-react";
+import { Box, Download, FolderLock, GitBranch, History, PanelRight, Pencil, Play, ShieldCheck } from "lucide-react";
 import { useState } from "react";
 import { useActiveSessionBundle, useAtelier } from "../store/useAtelierStore";
 import { workspaceBasename } from "../utils/format";
 
 interface AppleTopBarProps {
   onOpenHistory: () => void;
+  onOpenArtifacts: () => void;
+  onOpenGovernance: () => void;
 }
 
-export function AppleTopBar({ onOpenHistory }: AppleTopBarProps) {
+export function AppleTopBar({ onOpenHistory, onOpenArtifacts, onOpenGovernance }: AppleTopBarProps) {
   const { state, dispatch, renameSession, updateSessionWorkspace, sendGoal, exportTaskBundle } = useAtelier();
   const { session, tasks, branches, activeRunningTask, inspectedTask } = useActiveSessionBundle();
   const [editOpen, setEditOpen] = useState(false);
@@ -74,6 +76,16 @@ export function AppleTopBar({ onOpenHistory }: AppleTopBarProps) {
               ]
             : []),
           [
+            {
+              label: "领域工件验收 (3D / 对比 / 公差表)",
+              icon: <Box />,
+              onSelect: onOpenArtifacts,
+            },
+            {
+              label: "能力分级门禁与领域验证器",
+              icon: <ShieldCheck />,
+              onSelect: onOpenGovernance,
+            },
             {
               label: "跨会话历史检索 (Ctrl+K)",
               icon: <History />,

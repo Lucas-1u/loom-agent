@@ -13,6 +13,8 @@ const RISK_LABEL: Record<string, string> = {
   delete: "删除操作 · 高风险",
   write: "文件写入 · 中风险",
   read: "只读检查",
+  pilot: "试点能力 · 需人工确认",
+  reference_only: "仅参考能力 · 禁止无人执行",
 };
 
 export function AppleApprovalCard({ item, onResolve }: AppleApprovalCardProps) {

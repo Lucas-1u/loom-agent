@@ -12,7 +12,7 @@ import type {
   TaskSnapshot,
 } from "../types/protocol";
 
-export type InspectorTab = "trace" | "telemetry" | "analytics";
+export type InspectorTab = "trace" | "telemetry" | "artifacts" | "analytics";
 export type ThemeMode = "dark" | "light";
 export type StreamStatus = "connecting" | "live" | "reconnecting" | "offline" | "demo";
 

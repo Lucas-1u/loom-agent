@@ -30,7 +30,7 @@ from ..models.adapter import ImageRef, Message, ModelAdapter, ModelError, ToolCa
 from ..tools.base import ErrorKind, ToolContext, ToolResult
 from ..tools.path_safety import normalize_root
 from ..tools.registry import ToolRegistry, execute
-from . import audit_gate, budget_policy, hooks, project_memory, rag_coordinator, read_cache, steering, tool_batch
+from . import audit_gate, budget_policy, capability_guard, domain_verifier, hooks, project_memory, rag_coordinator, read_cache, steering, tool_batch
 from .approval import args_fingerprint  # noqa: F401  # 保留导出：历史代码/测试可能引用
 from .context import ContextBuilder, TurnBuilder, phase_hint
 from .policy import Policy, make_context
@@ -368,6 +368,10 @@ class AgentCore:
         checkpoint_store: Any = None,
         checkpoint_enabled: bool = True,
         checkpoint_policy: Any = None,
+        # 治理层：能力分级门禁（ApprovalManager 挂起-恢复）与领域验证器闭环
+        approvals: Any = None,
+        capability_guard_instance: Any = None,
+        domain_verifier_runner: Any = None,
     ) -> None:
         self.adapter = adapter
         self.registry = registry
@@ -430,10 +434,15 @@ class AgentCore:
         self._system_prompt: str = ""
         self._last_prompt_tokens: int = 0
         self._total_cached_tokens: int = 0
-        # 取消事件、运行中插话队列（Wave 2）与声明式 Hooks 引擎（Wave 3）
+        # 取消事件、运行中插话队列（Wave 2）、Hooks（Wave 3）与能力分级门禁/领域验证器
         self._cancel_event: asyncio.Event = asyncio.Event()
         self._steer_inbox: steering.SteerInbox = steering.SteerInbox()
         self._hooks: hooks.HookEngine = hooks.HookEngine([], enabled=False)
+        self._approvals: Any = approvals
+        self._custom_capability_guard: Any = capability_guard_instance
+        self._custom_domain_verifiers: Any = domain_verifier_runner
+        self._capability_guard: capability_guard.CapabilityGuard = capability_guard.CapabilityGuard([], enabled=False)
+        self._domain_verifiers: domain_verifier.DomainVerifierRunner = domain_verifier.DomainVerifierRunner([], enabled=False)
 
     # ===================================================================== #
     # 公开属性
@@ -446,10 +455,11 @@ class AgentCore:
     # 取消
     # ===================================================================== #
     def cancel(self) -> None:
-        """请求取消当前任务（下一轮循环开始时生效）。"""
+        """请求取消当前任务（下一轮循环开始时生效，并立刻唤醒挂起中的能力审批）。"""
         if self._cancel_event is not None:
             self._cancel_event.set()
-        # 步骤 5：审批已移除，不再需要 cancel_all。
+        if self._approvals is not None:
+            self._approvals.cancel_all("任务已取消")
 
     def steer(self, text: str) -> dict[str, Any]:
         """运行中插入用户纠偏指令（FIFO 入队，在下一个安全检查点注入历史）。"""
@@ -632,6 +642,8 @@ class AgentCore:
             self._hooks = hooks.HookEngine(cfg_hooks, enabled=True)
         else:
             self._hooks = hooks.load_hook_engine(root)
+        self._capability_guard = self._custom_capability_guard or capability_guard.load_capability_guard(root)
+        self._domain_verifiers = self._custom_domain_verifiers or domain_verifier.load_domain_verifiers(root)
         self.bus.bind_task(state.task_id)
 
         # ---- 恢复：把中断前的对话与基线接管回来 ---------------------------
@@ -995,6 +1007,11 @@ class AgentCore:
             # ---- ACT：问模型要动作 --------------------------------------
             reply = await self._act_phase(state)
 
+            if self._cancel_event.is_set():
+                state.finish(TaskStatus.ABORTED, self._fallback_answer(state, "cancelled"), "cancelled")
+                self.bus.task_end("aborted", state.final_answer, "cancelled")
+                return
+
             if reply is None:
                 # 模型层失败，已经在 _act_phase 里发过事件
                 return
@@ -1230,6 +1247,8 @@ class AgentCore:
                     ]
                 if getattr(result, "_hook_feedback", ""):
                     content = (content + "\n\n" + str(result._hook_feedback)).strip()
+                if getattr(result, "_verifier_feedback", ""):
+                    content = (content + "\n\n" + str(result._verifier_feedback)).strip()
                 tb.add_tool(tc.id, tc.name, content, images=_imgs or None)
 
         # ★ 补齐缺失的 tool 消息 —— 保证 OpenAI 协议不变量
@@ -1384,6 +1403,12 @@ class AgentCore:
         if hook_denied is not None:
             return hook_denied
 
+        cap_denied = await capability_guard.enforce_capability_guard(
+            self._capability_guard, self._approvals, state, tc, self.bus, tool_obj=tool_obj,
+        )
+        if cap_denied is not None:
+            return cap_denied
+
         if tc.name == "search_docs":
             self.bus.rag_retrieve(
                 {"query": str(tc.arguments.get("query") or ""), "mode": "tool",
@@ -1394,6 +1419,7 @@ class AgentCore:
         res = await execute(self.registry, tc.name, tc.arguments, ctx)
         duration_ms = int((time.time() - t0) * 1000)
         await hooks.apply_post_tool_hooks(self._hooks, state, tc, res)
+        await domain_verifier.apply_post_tool_verifiers(self._domain_verifiers, state, tc, res)
         self._commit_tool_result(state, tc, res, duration_ms, tool_obj=tool_obj)
         return res
 
@@ -1979,21 +2005,25 @@ class AgentCore:
         vmode = getattr(self.config, "verification_mode", "auto")
         hook_enforced_ok = False
         if vmode not in ("heuristic", "off"):
-            hv, hd, houts = await hooks.run_stop_hooks_gate(
-                self._hooks, state, max_retries=getattr(self.config, "max_hook_stop_retries", 2),
-            )
-            if hv == "reject":
-                self.bus.error("hook_stop_rejected", hd, fatal=False, turn=turn)
-                self._history.append(Message.assistant(reply.content, reasoning=reply.reasoning))
-                self._history.append(Message.user(hd))
-                return "continue"
-            if hv == "fail":
-                answer = self._stamp_unverified(answer, hd)
-                state.finish(TaskStatus.ABORTED, answer, "hook_stop_failed")
-                self.bus.final_answer(answer, turn=turn)
-                self.bus.task_end("aborted", answer, "hook_stop_failed")
-                return "stop"
-            hook_enforced_ok = any(o.mode == "enforce" and o.ok for o in houts)
+            max_r = getattr(self.config, "max_hook_stop_retries", 2)
+            for rej_kind, fail_reason, fn in (
+                ("hook_stop_rejected", "hook_stop_failed", lambda: hooks.run_stop_hooks_gate(self._hooks, state, max_retries=max_r)),
+                ("domain_verifier_rejected", "domain_verifier_failed", lambda: domain_verifier.run_stop_verifiers_gate(self._domain_verifiers, state, max_retries=max_r)),
+            ):
+                gv, gd, gouts = await fn()
+                if gv == "reject":
+                    self.bus.error(rej_kind, gd, fatal=False, turn=turn)
+                    self._history.append(Message.assistant(reply.content, reasoning=reply.reasoning))
+                    self._history.append(Message.user(gd))
+                    return "continue"
+                if gv == "fail":
+                    answer = self._stamp_unverified(answer, gd)
+                    state.finish(TaskStatus.ABORTED, answer, fail_reason)
+                    self.bus.final_answer(answer, turn=turn)
+                    self.bus.task_end("aborted", answer, fail_reason)
+                    return "stop"
+                if any(o.mode == "enforce" and o.ok and not getattr(o, "skipped", False) for o in gouts):
+                    hook_enforced_ok = True
 
         if vmode not in ("hooks", "off") and not (vmode == "auto" and hook_enforced_ok):
             gate, detail = await self._verification_gate(state)

@@ -19,7 +19,7 @@ from typing import Any
 from ..models.adapter import ToolCall
 from ..tools.base import ErrorKind, ToolResult
 from ..tools.registry import ToolRegistry, execute
-from . import hooks
+from . import capability_guard, hooks
 from .state import TaskState
 
 
@@ -129,6 +129,18 @@ async def execute_parallel_batch(
         hook_denied = await hooks.check_pre_tool_hooks(core._hooks, state, tc, core.bus)
         if hook_denied is not None:
             slots.append({"tc": tc, "denied": hook_denied, "ctx": None, "tool": tool_obj})
+            continue
+
+        cap_denied = await capability_guard.enforce_capability_guard(
+            getattr(core, "_capability_guard", None),
+            getattr(core, "_approvals", None),
+            state,
+            tc,
+            core.bus,
+            tool_obj=tool_obj,
+        )
+        if cap_denied is not None:
+            slots.append({"tc": tc, "denied": cap_denied, "ctx": None, "tool": tool_obj})
             continue
 
         reserved += 1

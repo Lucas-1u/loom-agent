@@ -109,6 +109,18 @@ export function AppleCanvas({ onQuickPrompt, onRequestFork }: AppleCanvasProps) 
     }
   }, [session?.session_id, streamSignal, atBottom]);
 
+  useEffect(() => {
+    if (pendingApprovals.length > 0 && scrollRef.current) {
+      requestAnimationFrame(() => {
+        if (scrollRef.current) {
+          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
+      });
+      setAtBottom(true);
+      setMissedCount(0);
+    }
+  }, [pendingApprovals.length]);
+
   if (!session || (messages.length === 0 && tasks.length === 0)) {
     return (
       <ScrollArea bar={64} foot={160} className="flex-1 min-h-0">
@@ -167,7 +179,7 @@ export function AppleCanvas({ onQuickPrompt, onRequestFork }: AppleCanvasProps) 
         ref={scrollRef}
         onScroll={handleScroll}
         bar={72}
-        foot={164}
+        foot={activeRunningTask ? 212 : 164}
         className="flex-1 min-h-0"
       >
         <div className="mx-auto w-full max-w-[800px] px-5 sm:px-8 py-4 space-y-6">
@@ -260,18 +272,24 @@ export function AppleCanvas({ onQuickPrompt, onRequestFork }: AppleCanvasProps) 
               onForkFromTask={onRequestFork}
               onResumeTask={checkAndResumeTask}
             />
+          </div>
+        )}
+
+        {activeRunningTask && pendingApprovals.length > 0 && (
+          <div className="space-y-3">
             {pendingApprovals.map((ap) => (
               <AppleApprovalCard key={ap.approval_id} item={ap} onResolve={resolveApproval} />
             ))}
-            {runningTelemetry.pendingAsk && (
-              <AppleAskUserCard
-                taskId={activeRunningTask.task_id}
-                askId={runningTelemetry.pendingAsk.askId}
-                questions={runningTelemetry.pendingAsk.questions}
-                onSubmit={submitAskUser}
-              />
-            )}
           </div>
+        )}
+
+        {activeRunningTask && runningTelemetry.pendingAsk && (
+          <AppleAskUserCard
+            taskId={activeRunningTask.task_id}
+            askId={runningTelemetry.pendingAsk.askId}
+            questions={runningTelemetry.pendingAsk.questions}
+            onSubmit={submitAskUser}
+          />
         )}
 
         </div>
@@ -280,7 +298,7 @@ export function AppleCanvas({ onQuickPrompt, onRequestFork }: AppleCanvasProps) 
       {!atBottom && (
         <div
           className="pointer-events-none absolute inset-x-0 flex justify-center"
-          style={{ bottom: 162, zIndex: 4 }}
+          style={{ bottom: activeRunningTask ? 214 : 168, zIndex: 4 }}
         >
           <div className="pointer-events-auto">
             <Button size="sm" icon={<ArrowDown />} onClick={scrollToLatest}>

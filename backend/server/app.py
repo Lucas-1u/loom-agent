@@ -32,7 +32,7 @@ from typing import Any, AsyncIterator
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..config import LOOM_PHASE, LOOM_VERSION
@@ -670,6 +670,113 @@ def create_app(
                     }
                 )
         return {"session_id": session_id, "messages": msgs}
+
+    # ------------------------------------------------------------------ #
+    # 领域工件可视化验收（Domain Artifact Viewer）
+    # ------------------------------------------------------------------ #
+    @app.get("/api/sessions/{session_id}/artifacts")
+    async def session_artifacts(session_id: str) -> dict[str, Any]:
+        """
+        枚举会话产出的与工作区内的领域工程工件（3D STL/OBJ、渲染图、PDF、公差核验表、CAD 原件等）。
+        严格只读，且路径被约束在会话绑定工作区内并过滤密钥文件。
+        """
+        from .artifacts import list_session_artifacts
+
+        res = await asyncio.to_thread(list_session_artifacts, store, session_id)
+        if res is None:
+            raise HTTPException(404, f"会话不存在：{session_id}")
+        return res
+
+    @app.get("/api/sessions/{session_id}/artifacts/raw")
+    async def session_artifact_raw(
+        session_id: str,
+        path: str = Query(..., description="相对会话工作区的工件路径"),
+    ) -> FileResponse:
+        """
+        安全流式返回工作区内的单个工件原文件（严格校验工作区边界、禁越界、禁密钥文件）。
+        """
+        from .artifacts import MAX_RAW_BYTES, classify_artifact, resolve_session_file
+
+        sess = await store.get_session(session_id)
+        if sess is None:
+            raise HTTPException(404, f"会话不存在：{session_id}")
+        workspace = str(sess.get("workspace") or "")
+        try:
+            abs_path, rel_norm = resolve_session_file(workspace, path)
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+        import os
+
+        if os.path.getsize(abs_path) > MAX_RAW_BYTES:
+            raise HTTPException(413, "工件体积超过 32 MiB 在线预览上限")
+
+        _, mime, _ = classify_artifact(rel_norm)
+        return FileResponse(
+            abs_path,
+            media_type=mime,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    # ===================================================================== #
+    # Governance（能力分级门禁 + 领域验证器闭环）
+    # ===================================================================== #
+    @app.get("/api/sessions/{session_id}/governance")
+    async def session_governance(session_id: str) -> dict[str, Any]:
+        """
+        查询会话绑定工作区生效的能力分级矩阵（capabilities.yaml）与领域验证器清单（verifiers）。
+        """
+        from ..agent.capability_guard import load_capability_guard
+        from ..agent.domain_verifier import load_domain_verifiers
+
+        sess = await store.get_session(session_id)
+        if sess is None:
+            raise HTTPException(404, f"会话不存在：{session_id}")
+        workspace = str(sess.get("workspace") or "")
+
+        def _load() -> dict[str, Any]:
+            guard = load_capability_guard(workspace, include_user_global=True)
+            runner = load_domain_verifiers(workspace)
+            return {
+                "session_id": session_id,
+                "workspace": workspace,
+                "capabilities": guard.summary_dict(),
+                "verifiers": runner.summary_dict(),
+            }
+
+        return await asyncio.to_thread(_load)
+
+    @app.post("/api/sessions/{session_id}/verify")
+    async def run_session_verifiers(session_id: str) -> dict[str, Any]:
+        """
+        按需触发会话工作区的全部确定性领域验证器（tolerance_spec / stl_mesh_integrity / artifact_exists / command）。
+        """
+        from ..agent.domain_verifier import load_domain_verifiers
+
+        sess = await store.get_session(session_id)
+        if sess is None:
+            raise HTTPException(404, f"会话不存在：{session_id}")
+        workspace = str(sess.get("workspace") or "")
+        runner = await asyncio.to_thread(load_domain_verifiers, workspace)
+        outcomes = await runner.run_all(workspace, session_mode="workspace-write")
+        passed = sum(1 for o in outcomes if o.ok and not o.skipped)
+        failed = sum(1 for o in outcomes if not o.ok and not o.skipped)
+        skipped = sum(1 for o in outcomes if o.skipped)
+        return {
+            "ok": failed == 0,
+            "session_id": session_id,
+            "workspace": workspace,
+            "total": len(outcomes),
+            "passed": passed,
+            "failed": failed,
+            "skipped": skipped,
+            "outcomes": [o.to_dict() for o in outcomes],
+        }
 
     # ===================================================================== #
     # Task

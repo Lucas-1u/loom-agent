@@ -507,6 +507,18 @@ class EventBus:
             )
         )
 
+    def approval_request(self, payload: dict[str, Any], turn: int = 0) -> Event:
+        """发起审批挂起事件（能力分级门禁或高风险动作触发）。"""
+        return self.emit(Event.make(EventType.APPROVAL_REQUEST, payload, turn=turn))
+
+    def approval_decision(self, payload: dict[str, Any], turn: int = 0) -> Event:
+        """审批决策完成事件（approved / rejected / expired）。"""
+        return self.emit(Event.make(EventType.APPROVAL_DECISION, payload, turn=turn))
+
+    def approval_expired(self, payload: dict[str, Any], turn: int = 0) -> Event:
+        """审批等待超时事件。"""
+        return self.emit(Event.make(EventType.APPROVAL_EXPIRED, payload, turn=turn))
+
 
 # --------------------------------------------------------------------------- #
 # 便捷工具：收集事件（测试 / 调试用）

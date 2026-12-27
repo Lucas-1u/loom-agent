@@ -3235,12 +3235,79 @@ async def test_wave2_steering_server(db: TmpDB) -> None:
         shutil.rmtree(ws, ignore_errors=True)
 
 
+async def test_domain_artifacts_api(db: TmpDB) -> None:
+    """[ART] 领域工件可视化验收接口：列表枚举、类型识别、安全流式读取与越界/密钥拦截。"""
+    import os
+    import tempfile
+    from fastapi.testclient import TestClient
+    from .tools.registry import ToolRegistry
+
+    ws = tempfile.mkdtemp(prefix="loom_art_")
+    outside = tempfile.mkdtemp(prefix="loom_out_")
+    store = TaskStore(db.path)
+    await store.init()
+    try:
+        os.makedirs(os.path.join(ws, "exports"), exist_ok=True)
+        with open(os.path.join(ws, "exports", "flange.stl"), "w", encoding="utf-8") as f:
+            f.write("solid f\nendsolid f\n")
+        with open(os.path.join(ws, "exports", "tolerance_spec.json"), "w", encoding="utf-8") as f:
+            f.write('{"part":"flange","items":[{"name":"OD","nominal":200,"actual":200,"status":"pass"}]}')
+        with open(os.path.join(ws, "exports", "render.svg"), "w", encoding="utf-8") as f:
+            f.write("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'/>")
+        with open(os.path.join(ws, ".env"), "w", encoding="utf-8") as f:
+            f.write("SECRET_KEY=topsecret\n")
+        with open(os.path.join(outside, "escape.txt"), "w", encoding="utf-8") as f:
+            f.write("outside\n")
+
+        store.upsert_session_sync({"session_id": "s_art", "title": "CAD 验收", "workspace": ws})
+        sch = TaskScheduler(
+            store=store,
+            hub=EventHub(),
+            adapter=FakeAdapter([]),
+            registry=ToolRegistry(),
+            config=AgentConfig(),
+        )
+        app = create_app(store=store, hub=EventHub(), scheduler=sch)
+        with TestClient(app) as client:
+            r = client.get("/api/sessions/s_art/artifacts")
+            check(r.status_code == 200, f"artifacts 列表 200（{r.status_code}）")
+            body = r.json()
+            by_name = {a["name"]: a for a in body.get("artifacts") or []}
+            check(
+                "flange.stl" in by_name and by_name["flange.stl"]["kind"] == "mesh3d",
+                "★ STL 工件正确识别为 mesh3d",
+            )
+            check(
+                "tolerance_spec.json" in by_name and by_name["tolerance_spec.json"]["kind"] == "spec_table",
+                "★ 公差核验 JSON 正确识别为 spec_table",
+            )
+            check(".env" not in by_name, "★ 敏感 .env 自动排除在工件列表外")
+
+            r_raw = client.get("/api/sessions/s_art/artifacts/raw", params={"path": "exports/flange.stl"})
+            check(
+                r_raw.status_code == 200 and "solid f" in r_raw.text,
+                "★ /artifacts/raw 正常流式返回工作区内工件",
+            )
+            r_env = client.get("/api/sessions/s_art/artifacts/raw", params={"path": ".env"})
+            check(r_env.status_code == 403, f"★ /artifacts/raw 拦截 .env 返回 403（{r_env.status_code}）")
+            r_esc = client.get(
+                "/api/sessions/s_art/artifacts/raw",
+                params={"path": os.path.relpath(os.path.join(outside, "escape.txt"), ws)},
+            )
+            check(r_esc.status_code == 403, f"★ /artifacts/raw 拦截 ../ 路径越界返回 403（{r_esc.status_code}）")
+    finally:
+        await store.close()
+        shutil.rmtree(ws, ignore_errors=True)
+        shutil.rmtree(outside, ignore_errors=True)
+
+
 async def test_m1(db: TmpDB) -> None:
     await test_branches(db)
     await test_branch_summaries(db)
     await test_task_history(db)
     await test_p0_fixes(db)
     await test_wave2_steering_server(db)
+    await test_domain_artifacts_api(db)
 
 
 if __name__ == "__main__":

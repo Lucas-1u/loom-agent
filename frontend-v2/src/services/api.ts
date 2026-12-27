@@ -1,8 +1,10 @@
 import type {
+  ArtifactsResponse,
   BranchNode,
   ChatMessage,
   DeletePreview,
   EventEnvelope,
+  GovernanceResponse,
   HealthResponse,
   HistorySearchResponse,
   LlmSettings,
@@ -13,6 +15,7 @@ import type {
   SkillItem,
   StatsResponse,
   TaskSnapshot,
+  VerifyRunResponse,
 } from "../types/protocol";
 
 declare global {
@@ -200,4 +203,18 @@ export const api = {
     q.set("limit", String(params.limit ?? 50));
     return request<HistorySearchResponse>(`/api/history?${q.toString()}`);
   },
+
+  listArtifacts: (sessionId: string) =>
+    request<ArtifactsResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/artifacts`),
+
+  artifactRawUrl: (sessionId: string, relPath: string) =>
+    `${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}/artifacts/raw?path=${encodeURIComponent(relPath)}`,
+
+  getGovernance: (sessionId: string) =>
+    request<GovernanceResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/governance`),
+
+  runSessionVerifiers: (sessionId: string) =>
+    request<VerifyRunResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/verify`, {
+      method: "POST",
+    }),
 };

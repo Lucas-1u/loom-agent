@@ -268,3 +268,114 @@ export interface HistorySearchResponse {
   truncated: boolean;
   items: HistoryItem[];
 }
+
+export type ArtifactKind =
+  | "mesh3d"
+  | "image"
+  | "svg"
+  | "pdf"
+  | "spec_table"
+  | "cad_binary"
+  | "document";
+
+export interface ArtifactItem {
+  id: string;
+  path: string;
+  name: string;
+  ext: string;
+  kind: ArtifactKind;
+  mime: string;
+  previewable: boolean;
+  source: "session" | "workspace";
+  action?: string | null;
+  task_id?: string | null;
+  bytes: number;
+  mtime: number;
+}
+
+export interface ArtifactsResponse {
+  ok: boolean;
+  session_id: string;
+  workspace: string;
+  artifacts: ArtifactItem[];
+  counts: Record<string, number>;
+}
+
+export type CapabilityTier = "verified" | "pilot" | "reference_only" | "not_implemented";
+
+export interface CapabilityRuleItem {
+  id: string;
+  tier: CapabilityTier;
+  matchers: string[];
+  path_glob: string;
+  arg_pattern: string;
+  description: string;
+  reason: string;
+  fallback: string;
+  action: "allow" | "require_approval" | "block";
+  source: string;
+}
+
+export interface CapabilitySummary {
+  enabled: boolean;
+  default_tier: CapabilityTier;
+  sources: string[];
+  counts: Record<CapabilityTier, number>;
+  rules: CapabilityRuleItem[];
+}
+
+export interface VerifierSpecItem {
+  id: string;
+  kind: "tolerance_spec" | "stl_mesh_integrity" | "artifact_exists" | "command";
+  mode: "enforce" | "advisory";
+  trigger: "post_tool" | "stop" | "both";
+  description: string;
+  matcher: string;
+  path_glob: string;
+  paths: string[];
+  command: string;
+  timeout_s: number;
+  strict: boolean;
+  require_match: boolean;
+  min_triangles: number;
+  max_mm: number;
+  source: string;
+}
+
+export interface VerifierSummary {
+  enabled: boolean;
+  sources: string[];
+  count: number;
+  verifiers: VerifierSpecItem[];
+}
+
+export interface GovernanceResponse {
+  session_id: string;
+  workspace: string;
+  capabilities: CapabilitySummary;
+  verifiers: VerifierSummary;
+}
+
+export interface VerifierOutcomeItem {
+  verifier_id: string;
+  kind: string;
+  ok: boolean;
+  blocked: boolean;
+  skipped: boolean;
+  mode: "enforce" | "advisory";
+  summary: string;
+  details: string[];
+  metrics: Record<string, unknown>;
+  duration_ms: number;
+}
+
+export interface VerifyRunResponse {
+  ok: boolean;
+  session_id: string;
+  workspace: string;
+  total: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  outcomes: VerifierOutcomeItem[];
+}

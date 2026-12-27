@@ -409,6 +409,7 @@ export function AtelierProvider({ children }: { children: ReactNode }) {
   const resolveApproval = useCallback(async (taskId: string, approvalId: string, approved: boolean, reason?: string) => {
     if (stateRef.current.demoMode) {
       const sid = stateRef.current.activeSessionId ?? "";
+      const now = Math.floor(Date.now() / 1000);
       dispatch({
         type: "INGEST_ENVELOPE",
         envelope: {
@@ -417,14 +418,32 @@ export function AtelierProvider({ children }: { children: ReactNode }) {
           session_id: sid,
           event: {
             seq: 90,
-            ts: Math.floor(Date.now() / 1000),
+            ts: now,
             task_id: taskId,
-            turn: 1,
+            turn: 3,
             type: "approval.decision",
             data: { approval_id: approvalId, approved, status: approved ? "approved" : "rejected", reason: reason ?? "" },
           },
         },
       });
+      if (approvalId.startsWith("apr_demo_")) {
+        dispatch({
+          type: "INGEST_ENVELOPE",
+          envelope: {
+            id: Date.now() + 1,
+            task_id: taskId,
+            session_id: sid,
+            event: {
+              seq: 91,
+              ts: now,
+              task_id: taskId,
+              turn: 3,
+              type: "task.end",
+              data: { status: "done", reason: approved ? "capability_approved" : "capability_rejected" },
+            },
+          },
+        });
+      }
       notify(approved ? "已批准执行（演示模式）" : "已拒绝操作（演示模式）", "info");
       return true;
     }

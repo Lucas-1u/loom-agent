@@ -2,10 +2,12 @@ import { Button, Glass, Input, Modal, SidebarInset, SidebarProvider } from "glis
 import { useCallback, useEffect, useState } from "react";
 import { AtelierProvider, useActiveSessionBundle, useAtelier } from "../store/useAtelierStore";
 import type { Session } from "../types/protocol";
+import { AppleArtifactModal } from "./AppleArtifactModal";
 import { AppleBranchSheet } from "./AppleBranchSheet";
 import { AppleCanvas } from "./AppleCanvas";
 import { AppleComposer } from "./AppleComposer";
 import { AppleDeleteDialog, AppleForkModal, AppleNewSessionModal } from "./AppleGlisseModals";
+import { AppleGovernanceModal } from "./AppleGovernanceModal";
 import { AppleHistoryModal } from "./AppleHistoryModal";
 import { AppleInspector } from "./AppleInspector";
 import { AppleModelModal } from "./AppleModelModal";
@@ -34,6 +36,8 @@ function AppleTahoeShell() {
   const [draft, setDraft] = useState("");
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [governanceOpen, setGovernanceOpen] = useState(false);
+  const [artifactModal, setArtifactModal] = useState<{ open: boolean; path?: string; compare?: boolean }>({ open: false });
   const [renameTarget, setRenameTarget] = useState<Session | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<Session | null>(null);
@@ -121,7 +125,11 @@ function AppleTahoeShell() {
 
           <SidebarInset style={{ minWidth: 0, flex: 1, display: "flex", flexDirection: "row", height: "100%", overflow: "hidden", background: "transparent" }}>
             <div className="relative flex min-w-0 flex-1 flex-col h-full overflow-hidden">
-              <AppleTopBar onOpenHistory={() => setHistoryOpen(true)} />
+              <AppleTopBar
+                onOpenHistory={() => setHistoryOpen(true)}
+                onOpenArtifacts={() => setArtifactModal({ open: true })}
+                onOpenGovernance={() => setGovernanceOpen(true)}
+              />
               <AppleCanvas
                 onQuickPrompt={(p) => setDraft(p)}
                 onRequestFork={(taskId, seq) => setForkTarget({ taskId, seq })}
@@ -129,7 +137,12 @@ function AppleTahoeShell() {
               <AppleComposer draft={draft} setDraft={setDraft} />
             </div>
 
-            {state.inspectorOpen && <AppleInspector />}
+            {state.inspectorOpen && (
+              <AppleInspector
+                onOpenArtifactModal={(path, compare) => setArtifactModal({ open: true, path, compare })}
+                onOpenGovernance={() => setGovernanceOpen(true)}
+              />
+            )}
           </SidebarInset>
         </SidebarProvider>
       </div>
@@ -170,6 +183,15 @@ function AppleTahoeShell() {
       />
 
       <AppleHistoryModal open={historyOpen} onOpenChange={setHistoryOpen} />
+
+      <AppleGovernanceModal open={governanceOpen} onOpenChange={setGovernanceOpen} />
+
+      <AppleArtifactModal
+        open={artifactModal.open}
+        initialPath={artifactModal.path}
+        initialCompare={artifactModal.compare}
+        onOpenChange={(open) => setArtifactModal((prev) => ({ ...prev, open }))}
+      />
 
       <Modal open={Boolean(renameTarget)} onOpenChange={(v) => !v && setRenameTarget(null)} size="sm">
         <Modal.Header>

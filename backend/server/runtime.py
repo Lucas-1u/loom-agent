@@ -96,9 +96,9 @@ class TaskRuntime:
         # ---- 每个任务独立的一套 ----
         self.bus = EventBus()
         self.bus.bind_task(task_id)
-        # ★ 步骤 5：审批已从 Agent 循环移除，不再创建 ApprovalManager。
-        #   /api/approvals 端点保留但 resolve_approval 恒返回 False（见下），
-        #   前端若收到旧快照里的 awaiting_approval 状态会自然超时。
+        # 能力分级门禁（pilot / reference_only）复用 ApprovalManager 的 Future 挂起-恢复
+        from ..agent.approval import ApprovalManager
+        self._approvals = ApprovalManager(timeout_s=getattr(config, "approval_timeout_s", 180.0))
 
         # Spill：溢出存储（对齐 DeepSeek Harness dsh-spill-policy）
         spill_store = None
@@ -153,6 +153,7 @@ class TaskRuntime:
             checkpoint_store=checkpoint_store,
             checkpoint_enabled=getattr(ckpt_cfg, "enabled", False),
             checkpoint_policy=ckpt_policy,
+            approvals=self._approvals,
         )
 
         # ---- 服务层状态 ----
@@ -455,13 +456,10 @@ class TaskRuntime:
 
     async def resolve_approval(self, approval_id: str, decision: str, reason: str = "") -> bool:
         """
-        步骤 5：审批已从 Agent 循环移除，这里恒返回 False。
-
-        ★ 为什么保留这个方法：/api/approvals/{id}/decision 端点还在，
-          直接删会让旧前端/脚本得到 500。返回 False 让调用方得到明确的
-          「这个 id 不在等待中」，而不是假装成功。
+        响应能力分级门禁发起的审批挂起（一次性 pop 唤醒挂起协程）。
+        若 id 不在等待中 / 已决策 / 已超时，返回 False。
         """
-        return False
+        return self._approvals.resolve(approval_id, decision, reason=reason)
 
     async def resolve_user_input(self, ask_id: str, answers: list[dict]) -> str:
         """用户回答 ask_user 的问题。调 core 的 UserInputManager.resolve。

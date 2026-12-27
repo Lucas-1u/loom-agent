@@ -4,10 +4,10 @@
   "version": "0.1.0",
   "identifier": "com.loom.agent",
   "build": {
-    "frontendDist": "../frontend/dist",
-    "devUrl": "http://localhost:5173",
-    "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build"
+    "frontendDist": "../frontend-v2/dist",
+    "devUrl": "http://localhost:5174",
+    "beforeDevCommand": "npm --prefix ../frontend-v2 run dev",
+    "beforeBuildCommand": "npm --prefix ../frontend-v2 run build"
   },
   "app": {
     "windows": [

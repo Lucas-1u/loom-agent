@@ -32,6 +32,10 @@
   --accent-soft: rgba(0, 102, 204, 0.1);
   --emerald: #0066cc;
   --emerald-soft: rgba(0, 102, 204, 0.1);
+  --status-pass: #1d8348;
+  --status-pass-soft: rgba(29, 131, 72, 0.11);
+  --amber: #b25000;
+  --amber-soft: rgba(178, 80, 0, 0.11);
   --teal: #0066cc;
   --teal-soft: rgba(0, 102, 204, 0.1);
   --coral: #d70015;
@@ -69,6 +73,10 @@
   --accent-soft: rgba(41, 151, 255, 0.16);
   --emerald: #2997ff;
   --emerald-soft: rgba(41, 151, 255, 0.16);
+  --status-pass: #30d158;
+  --status-pass-soft: rgba(48, 209, 88, 0.16);
+  --amber: #ff9f0a;
+  --amber-soft: rgba(255, 159, 10, 0.16);
   --teal: #2997ff;
   --teal-soft: rgba(41, 151, 255, 0.16);
   --coral: #ff453a;
