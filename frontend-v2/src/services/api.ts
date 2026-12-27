@@ -4,6 +4,7 @@ import type {
   DeletePreview,
   EventEnvelope,
   HealthResponse,
+  HistorySearchResponse,
   LlmSettings,
   McpStatus,
   PermissionMode,
@@ -186,5 +187,17 @@ export const api = {
     const q = new URLSearchParams({ days: String(days) });
     if (workspace) q.set("workspace", workspace);
     return request<StatsResponse>(`/api/stats?${q.toString()}`);
+  },
+
+  exportTask: (taskId: string) =>
+    request<Record<string, unknown>>(`/api/tasks/${encodeURIComponent(taskId)}/export`),
+
+  searchHistory: (params: { q?: string; status?: string; workspace?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params.q?.trim()) q.set("q", params.q.trim());
+    if (params.status?.trim()) q.set("status", params.status.trim());
+    if (params.workspace?.trim()) q.set("workspace", params.workspace.trim());
+    q.set("limit", String(params.limit ?? 50));
+    return request<HistorySearchResponse>(`/api/history?${q.toString()}`);
   },
 };

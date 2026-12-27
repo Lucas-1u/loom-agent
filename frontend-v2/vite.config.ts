@@ -18,6 +18,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: resolve(root, "index.html"),
+        atelier: resolve(root, "atelier.html"),
         apple: resolve(root, "apple.html"),
         "apple-static": resolve(root, "apple-static.html"),
       },

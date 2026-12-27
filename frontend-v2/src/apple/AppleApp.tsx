@@ -6,6 +6,7 @@ import { AppleBranchSheet } from "./AppleBranchSheet";
 import { AppleCanvas } from "./AppleCanvas";
 import { AppleComposer } from "./AppleComposer";
 import { AppleDeleteDialog, AppleForkModal, AppleNewSessionModal } from "./AppleGlisseModals";
+import { AppleHistoryModal } from "./AppleHistoryModal";
 import { AppleInspector } from "./AppleInspector";
 import { AppleModelModal } from "./AppleModelModal";
 import { AppleSidebar } from "./AppleSidebar";
@@ -32,6 +33,7 @@ function AppleTahoeShell() {
 
   const [draft, setDraft] = useState("");
   const [newModalOpen, setNewModalOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<Session | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<Session | null>(null);
@@ -65,6 +67,17 @@ function AppleTahoeShell() {
     window.addEventListener("resize", syncResponsive);
     return () => window.removeEventListener("resize", syncResponsive);
   }, [dispatch]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setHistoryOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const toggleTheme = useCallback(() => setTheme((t) => (t === "light" ? "dark" : "light")), []);
   const toggleAmbient = useCallback(() => setAmbient((a) => !a), []);
@@ -108,7 +121,7 @@ function AppleTahoeShell() {
 
           <SidebarInset style={{ minWidth: 0, flex: 1, display: "flex", flexDirection: "row", height: "100%", overflow: "hidden", background: "transparent" }}>
             <div className="relative flex min-w-0 flex-1 flex-col h-full overflow-hidden">
-              <AppleTopBar />
+              <AppleTopBar onOpenHistory={() => setHistoryOpen(true)} />
               <AppleCanvas
                 onQuickPrompt={(p) => setDraft(p)}
                 onRequestFork={(taskId, seq) => setForkTarget({ taskId, seq })}
@@ -155,6 +168,8 @@ function AppleTahoeShell() {
         onClose={() => setForkTarget(null)}
         onFork={forkBranch}
       />
+
+      <AppleHistoryModal open={historyOpen} onOpenChange={setHistoryOpen} />
 
       <Modal open={Boolean(renameTarget)} onOpenChange={(v) => !v && setRenameTarget(null)} size="sm">
         <Modal.Header>

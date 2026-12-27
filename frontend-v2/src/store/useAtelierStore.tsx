@@ -14,7 +14,7 @@ import {
 } from "../data/demoShowcase";
 import { api, ApiError } from "../services/api";
 import { subscribeGlobalStream } from "../services/sse";
-import type { LlmSettings, PermissionMode, Session } from "../types/protocol";
+import type { HistorySearchResponse, LlmSettings, PermissionMode, Session } from "../types/protocol";
 import { isTaskActive } from "../utils/format";
 import { atelierReducer, type AtelierAction, type AtelierState, type ThemeMode } from "./atelierReducer";
 
@@ -31,6 +31,30 @@ function getDemoQueryFlag(): boolean {
     return new URLSearchParams(window.location.search).get("demo") === "1";
   } catch {
     return false;
+  }
+}
+
+function getInitialMode(): PermissionMode {
+  try {
+    const v = localStorage.getItem("loom.pref.mode");
+    if (v === "read-only" || v === "workspace-write" || v === "full-access" || v === "desktop") return v;
+  } catch { /* ignore */ }
+  return "workspace-write";
+}
+
+function getInitialWebSearch(): boolean {
+  try {
+    return localStorage.getItem("loom.pref.webSearch") === "1";
+  } catch {
+    return false;
+  }
+}
+
+function getInitialModel(): string {
+  try {
+    return localStorage.getItem("loom.pref.model") || "";
+  } catch {
+    return "";
   }
 }
 
@@ -56,9 +80,9 @@ const INITIAL_STATE: AtelierState = {
   tasksBySession: {},
   branchesBySession: {},
   eventsByTask: {},
-  mode: "workspace-write",
-  webSearch: false,
-  selectedModel: "",
+  mode: getInitialMode(),
+  webSearch: getInitialWebSearch(),
+  selectedModel: getInitialModel(),
   toast: null,
 };
 
@@ -80,6 +104,9 @@ interface AtelierContextValue {
   resolveApproval: (taskId: string, approvalId: string, approved: boolean, reason?: string) => Promise<boolean>;
   checkAndResumeTask: (taskId: string) => Promise<boolean>;
   inspectTask: (taskId: string | null, openTab?: "trace" | "telemetry") => Promise<void>;
+  jumpToHistoryTask: (sessionId: string, taskId: string) => Promise<void>;
+  exportTaskBundle: (taskId: string) => Promise<boolean>;
+  searchHistory: (params: { q?: string; status?: string; workspace?: string }) => Promise<HistorySearchResponse>;
   forkBranch: (sourceTaskId: string, fromSeq: number, goal: string, label: string, withSummary: boolean) => Promise<boolean>;
   submitAskUser: (taskId: string, askId: string, answers: Array<{ id: string; selected: string[]; custom?: string }>) => Promise<void>;
   restartMcpServer: (serverId: string) => Promise<void>;
@@ -462,6 +489,101 @@ export function AtelierProvider({ children }: { children: ReactNode }) {
     } catch { /* archived or unavailable */ }
   }, []);
 
+  const jumpToHistoryTask = useCallback(async (sessionId: string, taskId: string) => {
+    if (sessionId && sessionId !== stateRef.current.activeSessionId) {
+      dispatch({ type: "SELECT_SESSION", sessionId });
+    }
+    await inspectTask(taskId, "trace");
+  }, [inspectTask]);
+
+  const exportTaskBundle = useCallback(async (taskId: string) => {
+    try {
+      let payload: Record<string, unknown>;
+      if (stateRef.current.demoMode) {
+        const allTasks = Object.values(stateRef.current.tasksBySession).flat();
+        const task = allTasks.find((t) => t.task_id === taskId) ?? null;
+        const sid = task?.session_id ?? stateRef.current.activeSessionId ?? "";
+        const msgs = (stateRef.current.messagesBySession[sid] ?? []).filter((m) => m.task_id === taskId);
+        const evs = stateRef.current.eventsByTask[taskId] ?? [];
+        payload = {
+          format: "loom.task.export.v1",
+          exported_at: Math.floor(Date.now() / 1000),
+          demo: true,
+          task,
+          messages: msgs,
+          events: evs,
+        };
+      } else {
+        payload = await api.exportTask(taskId);
+      }
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${taskId}.loom-export.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      notify(`已导出任务材料：${taskId}.loom-export.json`, "success");
+      return true;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "导出任务失败", "error");
+      return false;
+    }
+  }, [notify]);
+
+  const searchHistory = useCallback(async (params: { q?: string; status?: string; workspace?: string }): Promise<HistorySearchResponse> => {
+    if (stateRef.current.demoMode) {
+      const q = (params.q ?? "").trim().toLowerCase();
+      const statusFilter = (params.status ?? "").trim();
+      const wsFilter = (params.workspace ?? "").trim();
+      const rows = Object.entries(stateRef.current.tasksBySession).flatMap(([sid, list]) => {
+        const sess = stateRef.current.sessions.find((s) => s.session_id === sid);
+        const msgs = stateRef.current.messagesBySession[sid] ?? [];
+        return list.map((t) => {
+          const evs = stateRef.current.eventsByTask[t.task_id] ?? [];
+          const ans = [...msgs].reverse().find((m) => m.task_id === t.task_id && m.role === "assistant")?.content ?? "";
+          let promptTokens = 0;
+          let completionTokens = 0;
+          let toolCalls = 0;
+          for (const e of evs) {
+            if (e.event.type === "llm.usage") {
+              promptTokens += Number(e.event.data.prompt_tokens ?? 0);
+              completionTokens += Number(e.event.data.completion_tokens ?? 0);
+            } else if (e.event.type === "tool.call") {
+              toolCalls += 1;
+            }
+          }
+          return {
+            task_id: t.task_id,
+            goal: t.goal,
+            status: t.status,
+            end_reason: t.end_reason ?? null,
+            workspace: t.workspace || sess?.workspace || "",
+            session_id: sid,
+            created_at: t.created_at ?? 0,
+            last_event_ts: t.ended_at ?? t.created_at ?? 0,
+            turn: t.turn ?? 1,
+            tool_calls: toolCalls,
+            event_count: evs.length,
+            has_error: t.status === "failed" || t.status === "error",
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            answer_preview: ans.slice(0, 140),
+          };
+        });
+      });
+      const filtered = rows
+        .filter((r) => !statusFilter || r.status === statusFilter)
+        .filter((r) => !wsFilter || r.workspace === wsFilter)
+        .filter((r) => !q || r.goal.toLowerCase().includes(q) || r.answer_preview.toLowerCase().includes(q) || r.workspace.toLowerCase().includes(q))
+        .sort((a, b) => b.last_event_ts - a.last_event_ts);
+      return { ok: true, total: filtered.length, returned: filtered.length, truncated: false, items: filtered };
+    }
+    return api.searchHistory(params);
+  }, []);
+
   const forkBranch = useCallback(async (sourceTaskId: string, fromSeq: number, goal: string, label: string, withSummary: boolean) => {
     const sid = stateRef.current.activeSessionId;
     if (!sid) return false;
@@ -592,6 +714,11 @@ export function AtelierProvider({ children }: { children: ReactNode }) {
 
   const setComposerPref = useCallback((patch: { mode?: PermissionMode; webSearch?: boolean; selectedModel?: string }) => {
     dispatch({ type: "SET_COMPOSER_PREF", ...patch });
+    try {
+      if (patch.mode !== undefined) localStorage.setItem("loom.pref.mode", patch.mode);
+      if (patch.webSearch !== undefined) localStorage.setItem("loom.pref.webSearch", patch.webSearch ? "1" : "0");
+      if (patch.selectedModel !== undefined) localStorage.setItem("loom.pref.model", patch.selectedModel);
+    } catch { /* ignore */ }
   }, []);
 
   return (
@@ -614,6 +741,9 @@ export function AtelierProvider({ children }: { children: ReactNode }) {
         resolveApproval,
         checkAndResumeTask,
         inspectTask,
+        jumpToHistoryTask,
+        exportTaskBundle,
+        searchHistory,
         forkBranch,
         submitAskUser,
         restartMcpServer,

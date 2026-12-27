@@ -1,12 +1,16 @@
 import { Button, Input, Modal, Toolbar, ToolbarTitle } from "glisse";
-import { FolderLock, GitBranch, PanelRight, Pencil, Play } from "lucide-react";
+import { Download, FolderLock, GitBranch, History, PanelRight, Pencil, Play } from "lucide-react";
 import { useState } from "react";
 import { useActiveSessionBundle, useAtelier } from "../store/useAtelierStore";
 import { workspaceBasename } from "../utils/format";
 
-export function AppleTopBar() {
-  const { state, dispatch, renameSession, updateSessionWorkspace, sendGoal } = useAtelier();
-  const { session, tasks, branches, activeRunningTask } = useActiveSessionBundle();
+interface AppleTopBarProps {
+  onOpenHistory: () => void;
+}
+
+export function AppleTopBar({ onOpenHistory }: AppleTopBarProps) {
+  const { state, dispatch, renameSession, updateSessionWorkspace, sendGoal, exportTaskBundle } = useAtelier();
+  const { session, tasks, branches, activeRunningTask, inspectedTask } = useActiveSessionBundle();
   const [editOpen, setEditOpen] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [workspaceDraft, setWorkspaceDraft] = useState("");
@@ -70,6 +74,20 @@ export function AppleTopBar() {
               ]
             : []),
           [
+            {
+              label: "跨会话历史检索 (Ctrl+K)",
+              icon: <History />,
+              onSelect: onOpenHistory,
+            },
+            ...(inspectedTask
+              ? [
+                  {
+                    label: "导出当前任务材料 (.json)",
+                    icon: <Download />,
+                    onSelect: () => void exportTaskBundle(inspectedTask.task_id),
+                  },
+                ]
+              : []),
             ...(session
               ? [
                   {

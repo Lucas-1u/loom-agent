@@ -1,6 +1,6 @@
 import { Button, ScrollArea } from "glisse";
-import { CornerDownRight, Sparkles, WifiOff } from "lucide-react";
-import { useEffect, useMemo, useRef } from "react";
+import { ArrowDown, CornerDownRight, Sparkles, WifiOff } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { useActiveSessionBundle, useAtelier } from "../store/useAtelierStore";
 import { formatClock, isTaskActive } from "../utils/format";
@@ -50,18 +50,64 @@ function AssistantGlyph() {
 export function AppleCanvas({ onQuickPrompt, onRequestFork }: AppleCanvasProps) {
   const { state, enterDemoMode, submitAskUser, resolveApproval, checkAndResumeTask, inspectTask } = useAtelier();
   const { session, messages, tasks, activeRunningTask } = useActiveSessionBundle();
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [atBottom, setAtBottom] = useState(true);
+  const [missedCount, setMissedCount] = useState(0);
+  const lastSessionRef = useRef<string | null>(null);
+  const lastSignalRef = useRef(0);
 
   const taskMap = useMemo(() => new Map(tasks.map((t) => [t.task_id, t])), [tasks]);
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, activeRunningTask?.task_id, state.eventsByTask[activeRunningTask?.task_id ?? ""]?.length]);
 
   const renderedCapsuleTasks = new Set<string>();
   const latestRunningEvents = activeRunningTask ? (state.eventsByTask[activeRunningTask.task_id] ?? []) : [];
   const runningTelemetry = useMemo(() => deriveTaskTelemetry(latestRunningEvents), [latestRunningEvents]);
   const pendingApprovals = useMemo(() => extractPendingApprovals(latestRunningEvents), [latestRunningEvents]);
+
+  const streamSignal = messages.length + latestRunningEvents.length;
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distance <= 56;
+    setAtBottom(nearBottom);
+    if (nearBottom) setMissedCount(0);
+  }, []);
+
+  const scrollToLatest = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    setAtBottom(true);
+    setMissedCount(0);
+  }, []);
+
+  useEffect(() => {
+    const sid = session?.session_id ?? null;
+    const el = scrollRef.current;
+    if (lastSessionRef.current !== sid) {
+      lastSessionRef.current = sid;
+      lastSignalRef.current = streamSignal;
+      setAtBottom(true);
+      setMissedCount(0);
+      if (el) {
+        requestAnimationFrame(() => {
+          el.scrollTop = el.scrollHeight;
+        });
+      }
+      return;
+    }
+    const delta = streamSignal - lastSignalRef.current;
+    lastSignalRef.current = streamSignal;
+    if (delta <= 0 || !el) return;
+    if (atBottom) {
+      requestAnimationFrame(() => {
+        el.scrollTop = el.scrollHeight;
+      });
+    } else {
+      setMissedCount((n) => n + delta);
+    }
+  }, [session?.session_id, streamSignal, atBottom]);
 
   if (!session || (messages.length === 0 && tasks.length === 0)) {
     return (
@@ -116,8 +162,15 @@ export function AppleCanvas({ onQuickPrompt, onRequestFork }: AppleCanvasProps) 
   }
 
   return (
-    <ScrollArea bar={72} foot={164} className="flex-1 min-h-0">
-      <div className="mx-auto w-full max-w-[800px] px-5 sm:px-8 py-4 space-y-6">
+    <div className="relative flex-1 min-h-0 flex flex-col">
+      <ScrollArea
+        ref={scrollRef}
+        onScroll={handleScroll}
+        bar={72}
+        foot={164}
+        className="flex-1 min-h-0"
+      >
+        <div className="mx-auto w-full max-w-[800px] px-5 sm:px-8 py-4 space-y-6">
         {messages.map((msg) => {
           const isSteer = msg.kind === "steer";
           const isUser = msg.role === "user" && !isSteer;
@@ -221,8 +274,21 @@ export function AppleCanvas({ onQuickPrompt, onRequestFork }: AppleCanvasProps) 
           </div>
         )}
 
-        <div ref={bottomRef} />
-      </div>
-    </ScrollArea>
+        </div>
+      </ScrollArea>
+
+      {!atBottom && (
+        <div
+          className="pointer-events-none absolute inset-x-0 flex justify-center"
+          style={{ bottom: 162, zIndex: 4 }}
+        >
+          <div className="pointer-events-auto">
+            <Button size="sm" icon={<ArrowDown />} onClick={scrollToLatest}>
+              {missedCount > 0 ? `回到最新 (+${missedCount})` : "回到最新"}
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

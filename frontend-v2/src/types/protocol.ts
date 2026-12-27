@@ -238,3 +238,33 @@ export interface ResumeCheckReport {
   blockers?: string[];
   [k: string]: unknown;
 }
+
+export interface HistoryItem {
+  task_id: string;
+  goal: string;
+  status: string;
+  end_reason?: string | null;
+  workspace: string;
+  session_id: string;
+  created_at: number;
+  last_event_ts: number;
+  turn: number;
+  tool_calls: number;
+  event_count: number;
+  has_error: boolean;
+  error_count?: number;
+  budget_exceeded?: boolean;
+  prompt_tokens: number;
+  completion_tokens: number;
+  reasoning_tokens?: number;
+  llm_calls?: number;
+  answer_preview: string;
+}
+
+export interface HistorySearchResponse {
+  ok: boolean;
+  total: number;
+  returned: number;
+  truncated: boolean;
+  items: HistoryItem[];
+}
