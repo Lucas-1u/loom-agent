@@ -170,9 +170,9 @@ await test("demoGovernance covers all 4 tiers, 3 deterministic verifiers, and ap
   const { DEMO_GOVERNANCE, DEMO_VERIFY_RESULT, buildDemoApprovalEnvelope } = govMod;
   const tiers = new Set(DEMO_GOVERNANCE.capabilities.rules.map((r) => r.tier));
   assert.deepEqual([...tiers].sort(), ["not_implemented", "pilot", "reference_only", "verified"]);
-  assert.equal(DEMO_GOVERNANCE.verifiers.count, 3);
+  assert.equal(DEMO_GOVERNANCE.verifiers.count, 4);
   assert.equal(DEMO_VERIFY_RESULT.ok, true);
-  assert.equal(DEMO_VERIFY_RESULT.passed, 3);
+  assert.equal(DEMO_VERIFY_RESULT.passed, 4);
 
   const pilotRule = DEMO_GOVERNANCE.capabilities.rules.find((r) => r.tier === "pilot");
   const envApproval = buildDemoApprovalEnvelope("s1", "t1", pilotRule);

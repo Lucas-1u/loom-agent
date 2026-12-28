@@ -32,6 +32,7 @@ const KIND_LABEL: Record<string, string> = {
   tolerance_spec: "公差规格表 JSON",
   stl_mesh_integrity: "STL 网格完整性",
   artifact_exists: "交付物完备性",
+  cad_model_health: "CAD 语义模型体检",
   command: "外部验证命令",
 };
 
@@ -52,6 +53,7 @@ interface CapabilitiesMatrixPaneProps {
   capabilities: CapabilitySummary;
   tierFilter: string;
   onChangeFilter: (v: string) => void;
+  sessionMode: string;
   demoMode: boolean;
   onSimulateApproval?: (rule: CapabilityRuleItem) => void;
 }
@@ -60,9 +62,11 @@ export function CapabilitiesMatrixPane({
   capabilities,
   tierFilter,
   onChangeFilter,
+  sessionMode,
   demoMode,
   onSimulateApproval,
 }: CapabilitiesMatrixPaneProps) {
+  const isFullMode = sessionMode === "full-access";
   const rules =
     tierFilter === "all"
       ? capabilities.rules
@@ -70,6 +74,20 @@ export function CapabilitiesMatrixPane({
 
   return (
     <div className="space-y-3.5">
+      {isFullMode && (
+        <div
+          className="rounded-[12px] border px-3.5 py-2.5 text-[12px] leading-relaxed"
+          style={{
+            background: "var(--accent-soft)",
+            borderColor: "var(--accent)",
+            color: "var(--ink-primary)",
+          }}
+        >
+          当前为 <strong className="font-mono-tabular">Full</strong> 全权托管模式：
+          <code>Pilot</code> 与 <code>Reference Only</code> 能力将<strong>免弹窗自动放行</strong>，仅对未实现的 <code>Not Implemented</code> 能力执行硬阻断。
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-2">
         <SegmentedControl
           aria-label="按能力分级筛选"
@@ -115,11 +133,11 @@ export function CapabilitiesMatrixPane({
                       className="rounded-full px-2 py-0.5 text-[11px] font-mono-tabular"
                       style={{ background: "var(--bg-subtle)", color: "var(--ink-secondary)" }}
                     >
-                      {meta.policy}
+                      {isFullMode && rule.action === "require_approval" ? "Full 免弹窗放行" : meta.policy}
                     </span>
                   </div>
 
-                  {demoMode && rule.action === "require_approval" && onSimulateApproval && (
+                  {demoMode && !isFullMode && rule.action === "require_approval" && onSimulateApproval && (
                     <Button size="sm" onClick={() => onSimulateApproval(rule)}>
                       试触发审批门禁
                     </Button>

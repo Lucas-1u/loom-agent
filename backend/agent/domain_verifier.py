@@ -47,7 +47,7 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".loom_spil
 @dataclass
 class VerifierSpec:
     id: str
-    kind: str  # tolerance_spec | stl_mesh_integrity | artifact_exists | command
+    kind: str  # tolerance_spec | stl_mesh_integrity | artifact_exists | command | cad_model_health
     mode: str = "enforce"  # enforce | advisory
     trigger: str = "both"  # post_tool | stop | both
     description: str = ""
@@ -62,6 +62,9 @@ class VerifierSpec:
     min_bytes: int = 1
     max_mm: float = 0.0
     min_mm: float = 0.0
+    expected_mass_g: float = 0.0
+    mass_tolerance_pct: float = 1.0
+    max_interference_mm3: float = 0.0
     allow_in_readonly: bool = False
     counts_as_verification: bool = True
     source: str = ""
@@ -489,19 +492,21 @@ def _parse_verifier_spec(raw: Any, idx: int, source: str) -> VerifierSpec | None
     if not isinstance(raw, dict):
         return None
     kind = str(raw.get("kind") or raw.get("type") or "").strip().lower()
-    if kind not in ("tolerance_spec", "stl_mesh_integrity", "artifact_exists", "command"):
+    if kind not in ("tolerance_spec", "stl_mesh_integrity", "artifact_exists", "command", "cad_model_health"):
         return None
     vid = str(raw.get("id") or raw.get("name") or f"verifier_{idx}").strip() or f"verifier_{idx}"
     mode = str(raw.get("mode") or "enforce").strip().lower()
     if mode not in ("enforce", "advisory"):
         mode = "enforce"
-    trigger = str(raw.get("trigger") or ("stop" if kind == "command" else "both")).strip().lower()
+    default_trig = "stop" if kind in ("command", "cad_model_health") else "both"
+    trigger = str(raw.get("trigger") or default_trig).strip().lower()
     if trigger not in ("post_tool", "stop", "both"):
         trigger = "both"
     paths_raw = raw.get("paths")
     paths = [str(x).strip() for x in paths_raw if str(x).strip()] if isinstance(paths_raw, list) else []
     if isinstance(raw.get("path"), str) and raw["path"].strip():
         paths.append(raw["path"].strip())
+    default_max_mm = 5000.0 if kind == "cad_model_health" else 0.0
     return VerifierSpec(
         id=vid,
         kind=kind,
@@ -514,11 +519,14 @@ def _parse_verifier_spec(raw: Any, idx: int, source: str) -> VerifierSpec | None
         command=str(raw.get("command") or "").strip(),
         timeout_s=max(1.0, min(300.0, float(raw.get("timeout_s") or 30.0))),
         strict=bool(raw.get("strict", False)),
-        require_match=bool(raw.get("require_match", True)),
+        require_match=bool(raw.get("require_match", kind != "cad_model_health")),
         min_triangles=max(1, int(raw.get("min_triangles") or 4)),
         min_bytes=max(0, int(raw.get("min_bytes") if raw.get("min_bytes") is not None else 1)),
-        max_mm=max(0.0, float(raw.get("max_mm") or 0.0)),
+        max_mm=max(0.0, float(raw.get("max_mm") if raw.get("max_mm") is not None else default_max_mm)),
         min_mm=max(0.0, float(raw.get("min_mm") or 0.0)),
+        expected_mass_g=max(0.0, float(raw.get("expected_mass_g") or 0.0)),
+        mass_tolerance_pct=max(0.01, float(raw.get("mass_tolerance_pct") or 1.0)),
+        max_interference_mm3=max(0.0, float(raw.get("max_interference_mm3") or 0.0)),
         allow_in_readonly=bool(raw.get("allow_in_readonly", False)),
         counts_as_verification=bool(raw.get("counts_as_verification", True)),
         source=source,
@@ -578,13 +586,33 @@ class DomainVerifierRunner:
             return _run_artifact_exists(spec, workspace)
         return _run_command_verifier(spec, workspace, session_mode)
 
-    async def run_one(self, spec: VerifierSpec, workspace: str, *, session_mode: str = "workspace-write") -> VerifierOutcome:
+    async def run_one(
+        self,
+        spec: VerifierSpec,
+        workspace: str,
+        *,
+        session_mode: str = "workspace-write",
+        registry: Any = None,
+    ) -> VerifierOutcome:
+        if spec.kind == "cad_model_health":
+            from .cad_verifier import run_cad_model_health
+
+            return await run_cad_model_health(spec, workspace, registry=registry)
         return await asyncio.to_thread(self._run_sync, spec, workspace, session_mode)
 
-    async def run_all(self, workspace: str, *, session_mode: str = "workspace-write") -> list[VerifierOutcome]:
+    async def run_all(
+        self,
+        workspace: str,
+        *,
+        session_mode: str = "workspace-write",
+        registry: Any = None,
+    ) -> list[VerifierOutcome]:
         if not self.enabled or not self.specs:
             return []
-        return [await self.run_one(spec, workspace, session_mode=session_mode) for spec in self.specs]
+        return [
+            await self.run_one(spec, workspace, session_mode=session_mode, registry=registry)
+            for spec in self.specs
+        ]
 
     async def run_post_tool(
         self,
@@ -593,6 +621,7 @@ class DomainVerifierRunner:
         *,
         workspace: str,
         session_mode: str = "workspace-write",
+        registry: Any = None,
     ) -> list[VerifierOutcome]:
         if not self.has_verifiers("post_tool"):
             return []
@@ -614,21 +643,30 @@ class DomainVerifierRunner:
                 if not (fnmatch.fnmatch(rel_path, spec.path_glob) or fnmatch.fnmatch(Path(rel_path).name, spec.path_glob)):
                     continue
             elif spec.path_glob and not rel_path and spec.kind != "command":
-                # 只有当工具未提供路径时（如 run_command 生成了工件），允许非只读工具触发
                 if tool_name in ("read_file", "list_dir", "search_text", "search_docs", "update_todo"):
                     continue
             elif tool_name in ("read_file", "list_dir", "search_text", "search_docs", "update_todo"):
                 continue
-            outcomes.append(await self.run_one(spec, workspace, session_mode=session_mode))
+            outcomes.append(
+                await self.run_one(spec, workspace, session_mode=session_mode, registry=registry)
+            )
         return outcomes
 
-    async def run_stop(self, *, workspace: str, session_mode: str = "workspace-write") -> list[VerifierOutcome]:
+    async def run_stop(
+        self,
+        *,
+        workspace: str,
+        session_mode: str = "workspace-write",
+        registry: Any = None,
+    ) -> list[VerifierOutcome]:
         if not self.has_verifiers("stop"):
             return []
         outcomes: list[VerifierOutcome] = []
         for spec in self.specs:
             if spec.trigger in ("stop", "both"):
-                outcomes.append(await self.run_one(spec, workspace, session_mode=session_mode))
+                outcomes.append(
+                    await self.run_one(spec, workspace, session_mode=session_mode, registry=registry)
+                )
         return outcomes
 
     def summary_dict(self) -> dict[str, Any]:
@@ -644,6 +682,7 @@ def load_domain_verifiers(
     workspace: str,
     *,
     extra_specs: list[VerifierSpec] | None = None,
+    include_builtin_cad: bool = False,
 ) -> DomainVerifierRunner:
     """加载工作区 verifiers.yaml/.json 与 capabilities.yaml 内嵌 verifiers 段。"""
     specs: list[VerifierSpec] = []
@@ -672,6 +711,13 @@ def load_domain_verifiers(
                 if added and rel not in sources:
                     sources.append(rel)
 
+    if include_builtin_cad and not specs:
+        from .cad_verifier import default_cad_health_spec
+
+        cad_spec = default_cad_health_spec()
+        specs.append(cad_spec)
+        sources.append(cad_spec.source)
+
     if extra_specs:
         for s in extra_specs:
             specs.append(s)
@@ -685,12 +731,14 @@ async def apply_post_tool_verifiers(
     state: Any,
     tc: Any,
     res: Any,
+    *,
+    registry: Any = None,
 ) -> list[VerifierOutcome]:
     """Post-Tool 领域核验：附着反馈到 ToolResult，并在需要时写入 command_history。"""
     if runner is None or res is None or not res.ok or not runner.has_verifiers("post_tool"):
         return []
     outcomes = await runner.run_post_tool(
-        tc.name, tc.arguments, workspace=state.workspace, session_mode=state.session_mode,
+        tc.name, tc.arguments, workspace=state.workspace, session_mode=state.session_mode, registry=registry,
     )
     notes: list[str] = []
     for out in outcomes:
@@ -717,11 +765,30 @@ async def run_stop_verifiers_gate(
     state: Any,
     *,
     max_retries: int = 2,
+    registry: Any = None,
 ) -> tuple[str, str, list[VerifierOutcome]]:
     """Pre-Done 领域验证器闭环闸门：enforce 失败且尚余重试预算时驳回并触发自修。"""
-    if runner is None or not runner.has_verifiers("stop"):
+    from .cad_verifier import default_cad_health_spec, run_cad_model_health, task_used_solidworks_modeling
+
+    outcomes: list[VerifierOutcome] = []
+    has_explicit_cad = bool(
+        runner is not None and any(s.kind == "cad_model_health" for s in runner.specs)
+    )
+    if runner is not None and runner.has_verifiers("stop"):
+        outcomes.extend(
+            await runner.run_stop(
+                workspace=state.workspace, session_mode=state.session_mode, registry=registry,
+            )
+        )
+    # 零配置兜底：若本任务执行过 SolidWorks 建模写操作且未显式声明 cad_model_health，自动做语义体检
+    if not has_explicit_cad and task_used_solidworks_modeling(state):
+        outcomes.append(
+            await run_cad_model_health(
+                default_cad_health_spec(), state.workspace, registry=registry,
+            )
+        )
+    if not outcomes:
         return "ok", "", []
-    outcomes = await runner.run_stop(workspace=state.workspace, session_mode=state.session_mode)
     for out in outcomes:
         if not out.skipped and out.counts_as_verification and hasattr(state, "note_command"):
             state.note_command(
@@ -742,6 +809,6 @@ async def run_stop_verifiers_gate(
         return "reject", (
             f"[系统 · 领域验证器核验未通过（第 {retries + 1}/{max_retries} 次）]\n"
             f"{detail}\n"
-            "请先依据上述确定性工程校验报告修复工件/公差缺陷，核验通过后再给出最终结论。"
+            "请先依据上述确定性工程校验报告修复工件/模型缺陷，核验通过后再给出最终结论。"
         ), outcomes
     return "fail", f"领域验证器核验未通过：\n{detail}", outcomes

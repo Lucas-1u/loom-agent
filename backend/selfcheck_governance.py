@@ -380,11 +380,195 @@ verifiers:
 def main() -> None:
     asyncio.run(test_capability_guard_rules_and_approval())
     print("[PASS] test_capability_guard_rules_and_approval")
+    asyncio.run(test_gateway_unwrap_full_mode_and_sw_bridge())
+    print("[PASS] test_gateway_unwrap_full_mode_and_sw_bridge")
+    asyncio.run(test_cad_semantic_verifier_and_live_repair())
+    print("[PASS] test_cad_semantic_verifier_and_live_repair")
     asyncio.run(test_domain_verifiers_and_self_repair_loop())
     print("[PASS] test_domain_verifiers_and_self_repair_loop")
     test_governance_and_verify_api()
     print("[PASS] test_governance_and_verify_api")
     print("ALL GOVERNANCE SELFCHECKS PASSED!")
+
+
+async def test_cad_semantic_verifier_and_live_repair() -> None:
+    from .agent.cad_verifier import evaluate_cad_snapshot
+    from .agent.domain_verifier import VerifierSpec
+
+    # 1) 4 维度离线确定性体检（量纲 1000x + 重建报错 + 草图悬空/过定义/Fix + 装配干涉 + CSWP 质量精度）
+    spec = VerifierSpec(
+        id="cad_strict", kind="cad_model_health", mode="enforce", trigger="stop",
+        max_mm=1000.0, expected_mass_g=2400.0, mass_tolerance_pct=1.0, strict=True,
+    )
+    bad_snap = {
+        "rebuild_ok": False,
+        "feature_errors": [{"name": "Fillet2", "error": "radius too large"}],
+        "bounding_box": {"size_mm": [50000.0, 50000.0, 20000.0]},
+        "mass_properties": {"volume_mm3": 120000.0, "mass_g": 2650.0, "material_assigned": True},
+        "sketch_quality": {
+            "sketches": [
+                {"name": "Sketch1", "constrained_status": 3, "fix_count": 0, "dangling": False},
+                {"name": "Sketch2", "constrained_status": 2, "fix_count": 2, "dangling": True},
+                {"name": "Sketch3", "constrained_status": 4, "fix_count": 0, "dangling": False},
+            ]
+        },
+        "interference": {
+            "interference_count": 1,
+            "items": [{"components": ["Flange-1", "Shaft-1"], "volume_mm3": 145.6}],
+        },
+    }
+    ok, fails, _warns, met = evaluate_cad_snapshot(bad_snap, spec=spec, source_label="test_asm")
+    assert not ok
+    joined = "\n".join(fails)
+    assert "Fillet2" in joined
+    assert "放大 1000 倍" in joined
+    assert "质量核验超差" in joined
+    assert "Sketch2" in joined and "悬空" in joined and "Fix" in joined
+    assert "Sketch3" in joined and "过定义" in joined
+    assert "Flange-1 × Shaft-1" in joined and "145.60 mm³" in joined
+    assert met["feature_error_count"] == 1 and met["interference_count"] == 1
+
+    good_snap = {
+        "rebuild_ok": True,
+        "feature_errors": [],
+        "bounding_box": {"size_mm": [200.0, 200.0, 24.0]},
+        "mass_properties": {"volume_mm3": 308000.0, "mass_g": 2412.0, "material_assigned": True},
+        "sketch_quality": {"sketches": [{"name": "Sketch1", "constrained_status": 3, "fix_count": 0, "dangling": False}]},
+        "interference": {"interference_count": 0, "items": []},
+    }
+    ok2, fails2, _w2, _m2 = evaluate_cad_snapshot(good_snap, spec=spec, source_label="ok_part")
+    assert ok2 and not fails2
+
+    # 2) 零配置 SolidWorks 在线只读 MCP 自动体检 + 驳回误单位 + 自修闭环
+    sw_state = {"size_mm": [50000.0, 50000.0, 20000.0], "volume_mm3": 1e12, "mass_g": 7.8e9}
+
+    class _MockSwGatewayTool(Tool):
+        name = "mcp__solidworks__sw_call_tool"
+        description = "mock sw gateway"
+        gateway_target_arg = "name"
+        parameters = {"type": "object", "properties": {"name": {"type": "string"}, "arguments": {"type": "object"}}}
+
+        async def run(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+            inner = str(args.get("name") or "")
+            iargs = args.get("arguments") or {}
+            if inner == "solidworks_sketch_and_extrude":
+                return ToolResult.success(self.name, "extruded (50m bug)", data={"ok": True})
+            if inner == "solidworks_update_dimension":
+                sw_state["size_mm"] = [200.0, 200.0, 24.0]
+                sw_state["volume_mm3"] = 308000.0
+                sw_state["mass_g"] = 2412.0
+                return ToolResult.success(self.name, "fixed units to mm", data={"ok": True})
+            if inner == "solidworks_health_check":
+                return ToolResult.success(self.name, "ok", data={"solidworks_detected": True, "active_document": {"title": "flange.SLDPRT", "type": 1}})
+            if inner == "solidworks_bounding_box":
+                return ToolResult.success(self.name, "ok", data={"size_mm": list(sw_state["size_mm"])})
+            if inner == "solidworks_mass_properties":
+                return ToolResult.success(self.name, "ok", data={"volume_mm3": sw_state["volume_mm3"], "mass_g": sw_state["mass_g"], "material_assigned": True})
+            return ToolResult.success(self.name, f"ran {inner}", data={"iargs": iargs})
+
+    with tempfile.TemporaryDirectory() as td:
+        reg = ToolRegistry()
+        reg.register(_MockSwGatewayTool())
+        adapter = _ScriptedAdapter([
+            ModelReply(content="", tool_calls=[ToolCall(id="sw1", name="mcp__solidworks__sw_call_tool", arguments={"name": "solidworks_sketch_and_extrude", "arguments": {"depth": 50}})]),
+            ModelReply(content="法兰主体拉伸完成！"),
+            ModelReply(content="", tool_calls=[ToolCall(id="sw2", name="mcp__solidworks__sw_call_tool", arguments={"name": "solidworks_update_dimension", "arguments": {"depth_mm": 24}})]),
+            ModelReply(content="已修正单位为毫米并通过语义体检。"),
+        ])
+        bus = EventBus()
+        evs = collect(bus)
+        # 空工作区无 verifiers.yaml，且用 full-access 跳过 pilot 审批专注测语义自修闭环
+        core = AgentCore(
+            adapter, reg,
+            config=AgentConfig(max_turns=8, min_evidence=1, verification_mode="auto", stream=False),
+            bus=bus,
+        )
+        st = await core.run("在 SolidWorks 里拉伸一个 DN80 法兰", workspace=td, session_mode="full-access")
+        assert st.status == TaskStatus.DONE, f"expected DONE, got {st.status} ({st.end_reason})"
+        assert adapter.calls == 4, f"expected 4 calls (reject 50m -> repair -> pass), got {adapter.calls}"
+        assert any(e.type == EventType.ERROR and (e.data or {}).get("kind") == "domain_verifier_rejected" for e in evs)
+
+
+async def test_gateway_unwrap_full_mode_and_sw_bridge() -> None:
+    class _FakeGatewayTool:
+        gateway_target_arg = "name"
+
+    with tempfile.TemporaryDirectory() as td:
+        ws = Path(td)
+        # 模拟 solidworks-automation/capabilities.yaml 的真实格式（level + label + limitations + mcp_tools）
+        (ws / "capabilities.yaml").write_text(
+            json.dumps({
+                "capabilities": [
+                    {"id": "part_and_features", "label": "基础零件特征", "level": "verified"},
+                    {"id": "pack_and_go", "label": "Pack and Go", "level": "pilot", "limitations": ["需核对外部引用"]},
+                    {"id": "sw_auto_mate_ref", "label": "自动配合", "level": "reference_only", "mcp_tools": ["sw_auto_mate"]},
+                    {"id": "autocad_basic_drafting", "label": "AutoCAD 绘图", "level": "not_implemented", "limitations": ["ActiveX 阻塞"]},
+                ]
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        guard = load_capability_guard(str(ws), include_user_global=False, include_skill_capabilities=False)
+        gw_tool = _FakeGatewayTool()
+
+        # 1) 网关解包：verified 自动放行
+        d_ok = guard.evaluate(
+            "mcp__solidworks__sw_call_tool",
+            {"name": "solidworks_sketch_and_extrude", "arguments": {"depth": 10}},
+            tool_obj=gw_tool,
+            session_mode="workspace-write",
+        )
+        assert d_ok.allowed and d_ok.effective_tool == "solidworks_sketch_and_extrude"
+        assert d_ok.via_gateway == "mcp__solidworks__sw_call_tool"
+
+        # 2) Write 模式下 pilot 命中并挂起，且 PendingApproval 展示解包后的真实工具名
+        bus = EventBus()
+        state_w = TaskState(goal="pack", workspace=str(ws))
+        state_w.session_mode = "workspace-write"
+        approvals = ApprovalManager(timeout_s=5.0)
+        tc_gw = ToolCall(
+            id="gw1",
+            name="mcp__solidworks__sw_call_tool",
+            arguments={"name": "solidworks_pack_and_go", "arguments": {"path": "out/pkg"}},
+        )
+
+        async def _approve_gw() -> None:
+            while not approvals.waiting_ids:
+                await asyncio.sleep(0.01)
+            assert state_w.pending_approval is not None
+            assert state_w.pending_approval.tool == "solidworks_pack_and_go"
+            assert "sw_call_tool" in state_w.pending_approval.impact
+            approvals.resolve(approvals.waiting_ids[0], "approved", "OK")
+
+        t = asyncio.create_task(_approve_gw())
+        res_gw = await enforce_capability_guard(guard, approvals, state_w, tc_gw, bus, tool_obj=gw_tool)
+        await t
+        assert res_gw is None
+
+        # 3) Full 模式下 pilot 与 reference_only 均彻底免弹窗自动放行
+        state_f = TaskState(goal="full-run", workspace=str(ws))
+        state_f.session_mode = "full-access"
+        res_pilot_full = await enforce_capability_guard(guard, None, state_f, tc_gw, bus, tool_obj=gw_tool)
+        assert res_pilot_full is None
+        tc_ref_gw = ToolCall(id="gw2", name="mcp__solidworks__sw_call_tool", arguments={"name": "sw_auto_mate", "arguments": {}})
+        res_ref_full = await enforce_capability_guard(guard, None, state_f, tc_ref_gw, bus, tool_obj=gw_tool)
+        assert res_ref_full is None
+
+        # 4) Full 模式下 not_implemented 依然硬阻断
+        tc_blk_gw = ToolCall(id="gw3", name="mcp__solidworks__sw_call_tool", arguments={"name": "autocad_draw_line", "arguments": {}})
+        res_blk_full = await enforce_capability_guard(guard, None, state_f, tc_blk_gw, bus, tool_obj=gw_tool)
+        assert res_blk_full is not None and not res_blk_full.ok
+        assert "autocad_draw_line" in res_blk_full.summary
+
+    # 5) 若本机安装了 solidworks-automation/capabilities.yaml，验证空工作区自动桥接生效
+    installed = Path.home() / ".agents" / "skills" / "solidworks-automation" / "capabilities.yaml"
+    if installed.is_file():
+        with tempfile.TemporaryDirectory() as empty_ws:
+            auto_guard = load_capability_guard(empty_ws, include_user_global=False, include_skill_capabilities=True)
+            assert auto_guard.active and len(auto_guard.rules) >= 20
+            assert auto_guard.evaluate("mcp__solidworks__sw_call_tool", {"name": "solidworks_sketch_and_extrude"}, session_mode="workspace-write").action == "allow"
+            assert auto_guard.evaluate("mcp__solidworks__sw_call_tool", {"name": "solidworks_pack_and_go"}, session_mode="workspace-write").action == "require_approval"
+            assert auto_guard.evaluate("mcp__solidworks__sw_call_tool", {"name": "solidworks_pack_and_go"}, session_mode="full-access").action == "allow"
+            assert auto_guard.evaluate("mcp__solidworks__sw_call_tool", {"name": "autocad_draw_line"}, session_mode="full-access").action == "block"
 
 
 if __name__ == "__main__":

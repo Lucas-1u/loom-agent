@@ -110,6 +110,12 @@ class McpTool(Tool):
         self.source = dict(spec.source)
         self.server_instructions = str(getattr(spec, "server_instructions", "") or "").strip()
 
+    @property
+    def gateway_target_arg(self) -> str:
+        """若本工具为网关入口（如 sw_call_tool），返回承载真实目标工具名的参数键。"""
+        guard = self.manager.gateway_guard_for(self.server_id, self.original_name)
+        return guard.target_arg if guard is not None else ""
+
     def describe_action(self, args: dict[str, Any], ctx: ToolContext) -> dict[str, str]:
         return {
             "action": f"调用外部 MCP 工具「{self.original_name}」（Server：{self.server_id}）",

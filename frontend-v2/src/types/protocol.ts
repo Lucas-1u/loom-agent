@@ -326,7 +326,7 @@ export interface CapabilitySummary {
 
 export interface VerifierSpecItem {
   id: string;
-  kind: "tolerance_spec" | "stl_mesh_integrity" | "artifact_exists" | "command";
+  kind: "tolerance_spec" | "stl_mesh_integrity" | "artifact_exists" | "cad_model_health" | "command";
   mode: "enforce" | "advisory";
   trigger: "post_tool" | "stop" | "both";
   description: string;

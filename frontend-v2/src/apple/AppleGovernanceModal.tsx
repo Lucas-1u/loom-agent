@@ -70,7 +70,7 @@ export function AppleGovernanceModal({ open, onOpenChange }: AppleGovernanceModa
       if (state.demoMode) {
         await new Promise((r) => setTimeout(r, 260));
         setVerifyResult({ ...DEMO_VERIFY_RESULT, session_id: session.session_id, workspace: session.workspace });
-        notify("演示领域验证器全部通过（3/3）", "success");
+        notify(`演示领域验证器全部通过（${DEMO_VERIFY_RESULT.passed}/${DEMO_VERIFY_RESULT.total}）`, "success");
         return;
       }
       const res = await api.runSessionVerifiers(session.session_id);
@@ -165,6 +165,7 @@ export function AppleGovernanceModal({ open, onOpenChange }: AppleGovernanceModa
                   capabilities={governance.capabilities}
                   tierFilter={tierFilter}
                   onChangeFilter={setTierFilter}
+                  sessionMode={state.mode}
                   demoMode={state.demoMode}
                   onSimulateApproval={handleSimulateApproval}
                 />

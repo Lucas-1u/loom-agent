@@ -733,15 +733,17 @@ def create_app(
         """
         from ..agent.capability_guard import load_capability_guard
         from ..agent.domain_verifier import load_domain_verifiers
+        from ..agent.solidworks_cap_map import find_installed_skill_capabilities
 
         sess = await store.get_session(session_id)
         if sess is None:
             raise HTTPException(404, f"会话不存在：{session_id}")
         workspace = str(sess.get("workspace") or "")
+        cad_available = bool(mcp_manager is not None or find_installed_skill_capabilities())
 
         def _load() -> dict[str, Any]:
             guard = load_capability_guard(workspace, include_user_global=True)
-            runner = load_domain_verifiers(workspace)
+            runner = load_domain_verifiers(workspace, include_builtin_cad=cad_available)
             return {
                 "session_id": session_id,
                 "workspace": workspace,
@@ -754,16 +756,24 @@ def create_app(
     @app.post("/api/sessions/{session_id}/verify")
     async def run_session_verifiers(session_id: str) -> dict[str, Any]:
         """
-        按需触发会话工作区的全部确定性领域验证器（tolerance_spec / stl_mesh_integrity / artifact_exists / command）。
+        按需触发会话工作区的全部确定性领域验证器（tolerance_spec / stl_mesh_integrity / artifact_exists / cad_model_health / command）。
         """
         from ..agent.domain_verifier import load_domain_verifiers
+        from ..agent.solidworks_cap_map import find_installed_skill_capabilities
 
         sess = await store.get_session(session_id)
         if sess is None:
             raise HTTPException(404, f"会话不存在：{session_id}")
         workspace = str(sess.get("workspace") or "")
-        runner = await asyncio.to_thread(load_domain_verifiers, workspace)
-        outcomes = await runner.run_all(workspace, session_mode="workspace-write")
+        cad_available = bool(mcp_manager is not None or find_installed_skill_capabilities())
+        runner = await asyncio.to_thread(
+            load_domain_verifiers, workspace, include_builtin_cad=cad_available,
+        )
+        outcomes = await runner.run_all(
+            workspace,
+            session_mode="workspace-write",
+            registry=getattr(scheduler, "_registry", None),
+        )
         passed = sum(1 for o in outcomes if o.ok and not o.skipped)
         failed = sum(1 for o in outcomes if not o.ok and not o.skipped)
         skipped = sum(1 for o in outcomes if o.skipped)

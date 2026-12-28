@@ -1419,7 +1419,7 @@ class AgentCore:
         res = await execute(self.registry, tc.name, tc.arguments, ctx)
         duration_ms = int((time.time() - t0) * 1000)
         await hooks.apply_post_tool_hooks(self._hooks, state, tc, res)
-        await domain_verifier.apply_post_tool_verifiers(self._domain_verifiers, state, tc, res)
+        await domain_verifier.apply_post_tool_verifiers(self._domain_verifiers, state, tc, res, registry=self.registry)
         self._commit_tool_result(state, tc, res, duration_ms, tool_obj=tool_obj)
         return res
 
@@ -2008,7 +2008,7 @@ class AgentCore:
             max_r = getattr(self.config, "max_hook_stop_retries", 2)
             for rej_kind, fail_reason, fn in (
                 ("hook_stop_rejected", "hook_stop_failed", lambda: hooks.run_stop_hooks_gate(self._hooks, state, max_retries=max_r)),
-                ("domain_verifier_rejected", "domain_verifier_failed", lambda: domain_verifier.run_stop_verifiers_gate(self._domain_verifiers, state, max_retries=max_r)),
+                ("domain_verifier_rejected", "domain_verifier_failed", lambda: domain_verifier.run_stop_verifiers_gate(self._domain_verifiers, state, max_retries=max_r, registry=self.registry)),
             ):
                 gv, gd, gouts = await fn()
                 if gv == "reject":
